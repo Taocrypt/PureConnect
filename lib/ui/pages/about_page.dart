@@ -1,10 +1,10 @@
-import 'package:flutter/material.dart' as material;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:prism_ui/prism_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/app_icon.dart';
+import '../../core/qq_group.dart';
 import '../../core/updater.dart';
 import '../../l10n/strings.dart';
 import '../../state/providers.dart';
@@ -13,20 +13,31 @@ import '../kit/common.dart';
 import '../kit/dashboard_kit.dart';
 import '../widgets/update_dialog.dart';
 import 'disclaimer_page.dart';
+import 'licenses_page.dart';
 import 'update_mirrors_page.dart';
 
 /// PureConnect user group (QQ), the feedback channel.
 const feedbackGroupUrl = 'https://qm.qq.com/q/tLAgIcTjFY';
+const feedbackGroupNumber = '1132248058';
 const feedbackGroupName = 'PureConnect用户交流群';
 const coreRepoUrl = 'https://github.com/Mythologyli/zju-connect';
 const licenseName = 'AGPL-3.0';
 
-/// The core's version alone. The core reports
-/// `<version> (zju-connect <upstream>)`; the upstream has its own row.
+/// The core's own version. The core reports
+/// `<core version> (zju-connect <upstream>)`: the core version is the
+/// bridge's version plus the hash of the core sources it was built from
+/// (`1.1.0+3f2a1bc`); the upstream version goes in the 「上游内核」 row.
 String coreVersionLabel(String raw) {
   final v = raw.trim();
   final i = v.indexOf(' (');
   return (i < 0 ? v : v.substring(0, i)).trim();
+}
+
+/// The upstream zju-connect version inside the core's version string, or ''.
+String upstreamVersionLabel(String raw) {
+  final m = RegExp(r'\(zju-connect ([^)]*)\)').firstMatch(raw);
+  final v = m?.group(1)?.trim() ?? '';
+  return v == 'unknown' ? '' : v;
 }
 
 Future<void> _open(String url) => launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
@@ -55,7 +66,10 @@ class _AboutPageState extends ConsumerState<AboutPage> {
 
   @override
   Widget build(BuildContext context) {
-    final core = ref.watch(coreProvider.select((s) => s.version));
+    final running = ref.watch(coreProvider.select((s) => s.version));
+    // The running core's version, else what the bundled binary reports.
+    final core = running.isNotEmpty ? running : (ref.watch(bundledCoreVersionProvider).value ?? '');
+    final upstream = upstreamVersionLabel(core);
     final s = ref.watch(settingsProvider);
     final n = ref.read(settingsProvider.notifier);
     final cs = context.colorScheme;
@@ -104,14 +118,7 @@ class _AboutPageState extends ConsumerState<AboutPage> {
             title: context.tr('feedback_group'),
             subtitle: feedbackGroupName,
             trailing: external(),
-            onTap: () => _open(feedbackGroupUrl),
-          ),
-          SettingsTile(
-            glyph: AppGlyphs.cpu,
-            title: context.tr('upstream_core'),
-            subtitle: 'github.com/Mythologyli/zju-connect',
-            trailing: external(),
-            onTap: () => _open(coreRepoUrl),
+            onTap: () => openQqGroup(feedbackGroupUrl, group: feedbackGroupNumber),
           ),
         ]),
         SettingsGroup(children: [
@@ -148,7 +155,10 @@ class _AboutPageState extends ConsumerState<AboutPage> {
                     _DetailRow(
                         title: context.tr('core_version'),
                         value: coreVersionLabel(core).isEmpty ? context.tr('core_version_unknown') : coreVersionLabel(core)),
-                    const _DetailRow(title: 'zju-connect', value: 'Mythologyli/zju-connect', url: coreRepoUrl),
+                    _DetailRow(
+                        title: context.tr('upstream_core'),
+                        value: upstream.isEmpty ? 'Mythologyli/zju-connect' : upstream,
+                        url: coreRepoUrl),
                     _DetailRow(
                       title: context.tr('ui_design'),
                       value: 'FlClash / prism_ui',
@@ -251,22 +261,7 @@ class _DetailRow extends StatelessWidget {
   }
 }
 
-/// Flutter's licence page (every package's licence, plus PureConnect's
-/// AGPL-3.0 notice registered in main.dart), in a Material theme made from
-/// the app's colours since the rest of the app is not Material.
-Future<void> showAppLicensePage(BuildContext context, String version) {
-  final cs = context.colorScheme;
-  final theme = material.ThemeData(
-    colorScheme: material.ColorScheme.fromSeed(seedColor: cs.primary, brightness: cs.brightness),
-  );
-  return Navigator.of(context).push(material.MaterialPageRoute<void>(
-    builder: (_) => material.Theme(
-      data: theme,
-      child: material.LicensePage(
-        applicationName: 'PureConnect',
-        applicationVersion: version.isEmpty ? null : 'v$version',
-        applicationLegalese: 'Copyright (C) PureConnect contributors\nGNU AGPL-3.0-only',
-      ),
-    ),
-  ));
-}
+/// 开源许可: every package's licence (plus PureConnect's AGPL-3.0 notice
+/// registered in main.dart) in the app's own page style.
+Future<void> showAppLicensePage(BuildContext context, String version) =>
+    pushPage<void>(context, (_) => LicensesPage(version: version));

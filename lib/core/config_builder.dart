@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import '../models/profile.dart';
 import '../models/settings.dart';
 import 'extra_args.dart';
+import 'log_dir.dart';
 
 /// Builds the JSON config understood by zjuconnect-core. Keys are exactly the
 /// snake_case keys of upstream zju-connect's config.toml.
@@ -109,7 +110,11 @@ Map<String, dynamic> buildCoreConfig({
 }
 
 /// Where PCAP / TLS key-log files go (one pair per connection).
-String debugDir(String dataDir) => p.join(dataDir, 'debug');
+/// Debug output: Download/PureConnect on Android when writable, otherwise
+/// the data folder's `debug`.
+String debugDir(String dataDir) => publicLogDir ?? internalDebugDir(dataDir);
+
+String internalDebugDir(String dataDir) => p.join(dataDir, 'debug');
 
 String _stamp(DateTime? now) {
   final t = now ?? DateTime.now();

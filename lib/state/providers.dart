@@ -18,6 +18,7 @@ import '../core/notify.dart';
 import '../core/updater.dart' show currentAppVersion;
 import '../l10n/strings.dart';
 import '../core/protocol.dart';
+import '../core/reconnect.dart' as rc;
 import '../core/system_proxy.dart';
 import '../models/profile.dart';
 import '../models/settings.dart';
@@ -355,7 +356,7 @@ final proxyHealthProvider = NotifierProvider<ProxyHealthNotifier, ProxyHealth?>(
 /// Settings that only take effect on the next connection, as JSON.
 String connectionSettingsKey(AppSettings s) {
   final j = s.toJson();
-  for (final k in const ['favoriteResources', 'browserPackage', 'themeMode', 'seedColor', 'appIcon', 'useDynamicColor', 'locale', 'autoConnect', 'closeToTray', 'silentStart', 'hideDockIcon', 'shareWarningSeen', 'autoCheckUpdate', 'autoReconnect', 'reconnectDelay', 'notifications', 'minimizeToTray', 'lightweightMode', 'lightweightMinutes', 'warnProxyOverride', 'setupGuideShown',
+  for (final k in const ['favoriteResources', 'browserPackage', 'themeMode', 'seedColor', 'appIcon', 'useDynamicColor', 'locale', 'autoConnect', 'closeToTray', 'silentStart', 'hideDockIcon', 'shareWarningSeen', 'autoCheckUpdate', 'autoReconnect', 'reconnectDelay', 'notifications', 'vibrateOnDrop', 'minimizeToTray', 'lightweightMode', 'lightweightMinutes', 'warnProxyOverride', 'setupGuideShown',
       'updateMirrorMode', 'updateMirrors', 'primaryColors', 'colorStyle', 'pureBlack', 'sidebarBlur', 'liquidGlass',
       'floatingNavBar', 'tabAnimation', 'customTextScale', 'textScale', 'fontFamily', 'disclaimerAccepted']) {
     j.remove(k);
@@ -460,6 +461,9 @@ class CoreStatus {
     this.trafficMode,
     this.challenges = const [],
     this.reconnectAt,
+    this.reconnectWaitingNetwork = false,
+    this.reconnectAttempt = 0,
+    this.reconnectMax = 0,
   });
 
   final CoreState state;
@@ -474,11 +478,21 @@ class CoreStatus {
   /// Auto reconnect is waiting until this time (state stays error/stopped).
   final DateTime? reconnectAt;
 
+  /// Auto reconnect waits for the network to come back first.
+  final bool reconnectWaitingNetwork;
+
+  /// The attempt the pending reconnect will be, and the most there are.
+  final int reconnectAttempt;
+  final int reconnectMax;
+
+  /// An automatic reconnect is pending (counting down or waiting for the network).
+  bool get isReconnecting => reconnectAt != null || reconnectWaitingNetwork;
+
   bool get isBusy =>
       state == CoreState.starting || state == CoreState.connecting || state == CoreState.stopping;
   bool get isConnected => state == CoreState.connected;
   /// Busy, connected, or waiting to reconnect (the button then disconnects).
-  bool get isActive => isBusy || isConnected || reconnectAt != null;
+  bool get isActive => isBusy || isConnected || isReconnecting;
 
   CoreStatus copyWith({
     CoreState? state,
@@ -490,6 +504,9 @@ class CoreStatus {
     Object? trafficMode = _keep,
     List<Challenge>? challenges,
     Object? reconnectAt = _keep,
+    bool? reconnectWaitingNetwork,
+    int? reconnectAttempt,
+    int? reconnectMax,
   }) =>
       CoreStatus(
         state: state ?? this.state,
@@ -501,6 +518,9 @@ class CoreStatus {
         trafficMode: trafficMode == _keep ? this.trafficMode : trafficMode as TrafficMode?,
         challenges: challenges ?? this.challenges,
         reconnectAt: reconnectAt == _keep ? this.reconnectAt : reconnectAt as DateTime?,
+        reconnectWaitingNetwork: reconnectWaitingNetwork ?? this.reconnectWaitingNetwork,
+        reconnectAttempt: reconnectAttempt ?? this.reconnectAttempt,
+        reconnectMax: reconnectMax ?? this.reconnectMax,
       );
 
   static const _keep = Object();
@@ -537,18 +557,33 @@ class CoreController extends Notifier<CoreStatus> {
   /// Linux `sudo -S` password of this run, kept in memory only so an
   /// automatic reconnect in TUN mode can start the core again.
   String? _sudoPassword;
-  static const maxReconnectAttempts = 20;
+  /// Desktop: a reconnect waits for the network (see [_scheduleReconnect]);
+  /// bumped by [cancelReconnect] so a stale wait never starts the core.
+  bool _waitingNetwork = false;
+  int _reconnectGen = 0;
+  /// Android: CoreService runs auto reconnect itself (it must work while
+  /// the UI is gone); this UI only mirrors it and never reconnects too.
+  bool _nativePending = false;
+  static const maxReconnectAttempts = rc.maxReconnectAttempts;
 
-  /// Errors worth retrying: the tunnel or network went away, not the login.
-  static const reconnectableErrors = {
-    'session_expired', 'shutdown', 'reconnect_later', 'tunnel', 'network', 'dns', 'no_node', 'core_crashed',
-  };
+  /// Errors worth retrying: the tunnel or the network went away, not the login.
+  static const reconnectableErrors = rc.reconnectableErrors;
 
-  static bool isReconnectable(String? error) {
-    if (error == null) return true;
-    final key = errorKey(error);
-    return key == null || reconnectableErrors.contains(key);
-  }
+  static bool isReconnectable(String? error) => rc.isReconnectable(error);
+
+  /// Desktop: whether the network is back for the VPN server (tests swap it).
+  static Future<bool> Function(String host, int port) reachable = rc.serverReachable;
+
+  /// What CoreService needs to reconnect and alert on its own (Android).
+  static Map<String, dynamic> nativePolicy(AppSettings s) => {
+        'auto_reconnect': s.autoReconnect,
+        'delay': s.reconnectDelay.clamp(1, 3600),
+        'max': maxReconnectAttempts,
+        'notifications': s.notifications,
+        'vibrate': s.vibrateOnDrop,
+      };
+
+  bool get _native => ref.read(backendProvider) is AndroidCoreBackend;
 
   S get _s {
     final l = ref.read(settingsProvider).locale;
@@ -567,6 +602,10 @@ class CoreController extends Notifier<CoreStatus> {
     ref.onDispose(() => _sub?.cancel());
     final dataDir = ref.read(dataDirProvider);
     if (backend is AndroidCoreBackend) {
+      // CoreService follows these even while no UI is around.
+      ref.listen<String>(settingsProvider.select((s) => jsonEncode(nativePolicy(s))),
+          (_, next) => backend.setReconnectPolicy(jsonDecode(next) as Map<String, dynamic>));
+      Future.microtask(() => backend.setReconnectPolicy(nativePolicy(ref.read(settingsProvider))));
       // Re-attach to a session that kept running while the UI was gone.
       Future.microtask(() => _attachAndroid(backend, dataDir));
       return const CoreStatus();
@@ -643,7 +682,10 @@ class CoreController extends Notifier<CoreStatus> {
   /// the system proxy itself; Android: the activity finishes, CoreService
   /// stays. False when there is nothing to hand over (not connected, a
   /// challenge pending) or the core refused; the UI then simply stays.
-  Future<bool> enterLightweight() async {
+  ///
+  /// [tray]: desktop, the tray the detached core shows while no UI is
+  /// around (core/bridge/tray.go `TrayPlan`), built by DesktopShell.
+  Future<bool> enterLightweight({Map<String, dynamic>? tray}) async {
     if (_handedOff) return true;
     if (state.state != CoreState.connected || state.challenges.isNotEmpty || _reconnectTimer != null) return false;
     final backend = ref.read(backendProvider);
@@ -666,6 +708,7 @@ class CoreController extends Notifier<CoreStatus> {
       'attach_file': Lightweight.attachFile(dataDir).path,
       'exit_note': Lightweight.exitNoteFile(dataDir).path,
       if (_systemProxySet) ...await SystemProxy.restorePlan(dataDir, rootCore: _elevatedCore && !Platform.isWindows),
+      'tray': ?tray,
     };
     final port = await backend.detach(token: token, restore: restore);
     if (port == null) {
@@ -711,7 +754,16 @@ class CoreController extends Notifier<CoreStatus> {
         if (s == CoreState.connected) {
           _wasConnected = true;
           _reconnectAttempts = 0;
-          state = state.copyWith(state: s, error: null, startedAt: state.startedAt ?? DateTime.now());
+          _nativePending = false;
+          state = state.copyWith(
+            state: s,
+            error: null,
+            startedAt: state.startedAt ?? DateTime.now(),
+            reconnectAt: null,
+            reconnectWaitingNetwork: false,
+            reconnectAttempt: 0,
+            reconnectMax: 0,
+          );
           if (!_coreOwnsProxy) _applySystemProxy();
         } else if (s == CoreState.error) {
           state = state.copyWith(state: s, error: error, challenges: const []);
@@ -748,6 +800,8 @@ class CoreController extends Notifier<CoreStatus> {
         ref.read(trafficProvider.notifier).set(stats);
       case ProxyStatusEvent(:final ok, :final proxy):
         ref.read(proxyHealthProvider.notifier).set(ProxyHealth(ok, proxy));
+      case ReconnectEvent():
+        _onNativeReconnect(ev);
       case ResultEvent():
       case DetachedEvent():
       case PongEvent():
@@ -767,47 +821,165 @@ class CoreController extends Notifier<CoreStatus> {
       Lightweight.remove(dataDir);
       if (SystemProxy.supported) SystemProxy.recoverStale(dataDir).catchError((_) => false);
     }
-    if (Platform.isAndroid) Lightweight.remove(ref.read(dataDirProvider));
+    // While CoreService reconnects, the session is not over: keep what a
+    // re-attaching UI needs (attach file, applied settings, profile name).
+    final native = _nativePending;
+    if (Platform.isAndroid && !native) Lightweight.remove(ref.read(dataDirProvider));
     ref.read(flowsProvider.notifier).set(const []);
     ref.read(trafficProvider.notifier).set(TrafficStats.zero);
-    ref.read(appliedSettingsProvider.notifier).set(null);
+    if (!native) ref.read(appliedSettingsProvider.notifier).set(null);
     ref.read(probeProvider.notifier).clear();
     ref.read(proxyHealthProvider.notifier).set(null);
     state = CoreStatus(
       state: keepError ? CoreState.error : CoreState.stopped,
       error: error,
       version: state.version,
+      profileName: native ? state.profileName : '',
+      trafficMode: native ? state.trafficMode : null,
+      reconnectAt: native ? state.reconnectAt : null,
+      reconnectWaitingNetwork: native && state.reconnectWaitingNetwork,
+      reconnectAttempt: native ? state.reconnectAttempt : 0,
+      reconnectMax: native ? state.reconnectMax : 0,
     );
     _afterDrop(error);
   }
 
+  /// Android: CoreService reports its own reconnect. Mirror it so the
+  /// dashboard shows "reconnecting" and the button cancels it.
+  void _onNativeReconnect(ReconnectEvent ev) {
+    switch (ev.phase) {
+      case NativeReconnectPhase.waitingNetwork:
+      case NativeReconnectPhase.scheduled:
+        _nativePending = true;
+        _wasConnected = false;
+        final profile = state.profileName.isNotEmpty ? state.profileName : (ref.read(selectedProfileProvider)?.name ?? '');
+        state = state.copyWith(
+          // A re-attaching UI may still show the session as connecting.
+          state: state.isConnected || state.isBusy || state.state == CoreState.idle ? CoreState.error : null,
+          error: ev.error ?? state.error,
+          profileName: profile,
+          challenges: const [],
+          reconnectAt: ev.phase == NativeReconnectPhase.scheduled ? ev.at : null,
+          reconnectWaitingNetwork: ev.phase == NativeReconnectPhase.waitingNetwork,
+          reconnectAttempt: ev.attempt,
+          reconnectMax: ev.max,
+        );
+      case NativeReconnectPhase.attempting:
+        _nativePending = false;
+        _wasConnected = false;
+        state = state.copyWith(
+          state: CoreState.starting,
+          error: null,
+          session: null,
+          startedAt: null,
+          reconnectAt: null,
+          reconnectWaitingNetwork: false,
+        );
+      case NativeReconnectPhase.stopped:
+        final wasPending = _nativePending || state.isReconnecting;
+        _nativePending = false;
+        if (!wasPending) return;
+        state = state.copyWith(
+          state: state.isBusy || state.isConnected
+              ? null
+              : (ev.gaveUp || state.state == CoreState.error ? CoreState.error : CoreState.stopped),
+          reconnectAt: null,
+          reconnectWaitingNetwork: false,
+          reconnectAttempt: 0,
+          reconnectMax: 0,
+        );
+        if (!state.isActive) {
+          ref.read(appliedSettingsProvider.notifier).set(null);
+          Lightweight.remove(ref.read(dataDirProvider));
+        }
+    }
+  }
+
   /// The session ended without the user asking: notify, and reconnect when
-  /// that is turned on and the cause is one a retry can fix.
+  /// that is turned on and the cause is one a retry can fix. A failed
+  /// attempt keeps the chain going until [maxReconnectAttempts]; when the
+  /// error says the device is offline, wait for the network first so the
+  /// attempts are not used up while there is none.
+  ///
+  /// Android: CoreService does all of this natively (it has to work while
+  /// the UI is gone), so here it only resets the bookkeeping.
   void _afterDrop(String? error) {
-    if (_userStop || _reconnectTimer != null) return;
+    if (_reconnectTimer != null || _waitingNetwork) return;
     final wasConnected = _wasConnected;
-    final retrying = _reconnectAttempts > 0;
     _wasConnected = false;
-    if (!wasConnected && !retrying) return;
+    if (_native) return;
     final settings = ref.read(settingsProvider);
+    final d = rc.decideAfterDrop(
+      userStop: _userStop,
+      wasConnected: wasConnected,
+      attempts: _reconnectAttempts,
+      autoReconnect: settings.autoReconnect,
+      error: error,
+      hasProfile: ref.read(selectedProfileProvider) != null,
+    );
     final s = _s;
     final reason = error == null ? '' : humanizeErrorIn(s.lang, error);
-    final canRetry = settings.autoReconnect &&
-        isReconnectable(error) &&
-        _reconnectAttempts < maxReconnectAttempts &&
-        ref.read(selectedProfileProvider) != null;
-    if (!canRetry) {
-      _reconnectAttempts = 0;
-      if (wasConnected) _notify(s.t('notify_dropped'), reason);
+    switch (d.action) {
+      case rc.DropAction.none:
+        return;
+      case rc.DropAction.notify:
+        _reconnectAttempts = 0;
+        if (d.gaveUp) {
+          _log('warning', s.t('reconnect_gave_up'));
+          _notify(s.t('reconnect_gave_up'), reason);
+        } else if (d.alert) {
+          _notify(s.t('notify_dropped'), reason);
+        }
+      case rc.DropAction.retry:
+      case rc.DropAction.waitNetworkThenRetry:
+        final wait = d.action == rc.DropAction.waitNetworkThenRetry;
+        if (d.alert) {
+          final next = wait
+              ? s.t('reconnect_waiting_network')
+              : s.t('notify_reconnecting', {'s': '${rc.reconnectBackoff(settings.reconnectDelay, _reconnectAttempts + 1)}'});
+          _notify(s.t('notify_dropped'), reason.isEmpty ? next : '$reason\n$next');
+        }
+        _scheduleReconnect(waitNetwork: wait);
+    }
+  }
+
+  void _scheduleReconnect({required bool waitNetwork}) {
+    final gen = ++_reconnectGen;
+    if (!waitNetwork) {
+      _startCountdown();
       return;
     }
-    final delay = settings.reconnectDelay.clamp(1, 3600);
+    final profile = ref.read(selectedProfileProvider);
+    _waitingNetwork = true;
+    state = state.copyWith(
+      reconnectWaitingNetwork: true,
+      reconnectAttempt: _reconnectAttempts + 1,
+      reconnectMax: maxReconnectAttempts,
+    );
+    _log('warning', _s.t('reconnect_waiting_network'));
+    final host = profile?.effectiveServer ?? '';
+    final port = profile?.serverPort ?? 443;
+    bool cancelled() => gen != _reconnectGen || _userStop || !ref.mounted;
+    rc.waitForNetwork(() => host.isEmpty ? Future.value(true) : reachable(host, port), cancelled: cancelled).then((ok) {
+      if (!ok || cancelled()) return;
+      _waitingNetwork = false;
+      state = state.copyWith(reconnectWaitingNetwork: false);
+      _log('info', 'Network is back');
+      _startCountdown();
+    });
+  }
+
+  void _startCountdown() {
     _reconnectAttempts++;
+    final delay = rc.reconnectBackoff(ref.read(settingsProvider).reconnectDelay, _reconnectAttempts);
     final at = DateTime.now().add(Duration(seconds: delay));
-    state = state.copyWith(reconnectAt: at);
-    final msg = s.t('notify_reconnecting', {'s': '$delay'});
-    _log('warning', '$msg ($_reconnectAttempts/$maxReconnectAttempts)');
-    if (wasConnected) _notify(s.t('notify_dropped'), reason.isEmpty ? msg : '$reason\n$msg');
+    state = state.copyWith(
+      reconnectAt: at,
+      reconnectWaitingNetwork: false,
+      reconnectAttempt: _reconnectAttempts,
+      reconnectMax: maxReconnectAttempts,
+    );
+    _log('warning', '${_s.t('notify_reconnecting', {'s': '$delay'})} ($_reconnectAttempts/$maxReconnectAttempts)');
     _reconnectTimer = Timer(Duration(seconds: delay), () {
       _reconnectTimer = null;
       if (_userStop || state.reconnectAt == null) return;
@@ -829,8 +1001,12 @@ class CoreController extends Notifier<CoreStatus> {
   void cancelReconnect() {
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+    _reconnectGen++;
+    _waitingNetwork = false;
     _reconnectAttempts = 0;
-    if (state.reconnectAt != null) state = state.copyWith(reconnectAt: null);
+    if (state.isReconnecting) {
+      state = state.copyWith(reconnectAt: null, reconnectWaitingNetwork: false, reconnectAttempt: 0, reconnectMax: 0);
+    }
   }
 
   Future<void> _applySystemProxy() async {
@@ -904,8 +1080,10 @@ class CoreController extends Notifier<CoreStatus> {
       _log('info', 'PureConnect ${v.isEmpty ? '' : 'v$v '}on ${Platform.operatingSystem} ${Platform.operatingSystemVersion}');
     }
     _log('info', 'Connecting to ${profile.effectiveServer} (${profile.protocol.name}, ${settings.trafficMode.name})');
+    final backend = ref.read(backendProvider);
+    if (backend is AndroidCoreBackend) await backend.setReconnectPolicy(nativePolicy(settings));
     try {
-      await ref.read(backendProvider).start(
+      await backend.start(
             config: config,
             tun: tun,
             workDir: dataDir,
@@ -914,13 +1092,25 @@ class CoreController extends Notifier<CoreStatus> {
     } catch (e) {
       state = state.copyWith(state: CoreState.error, error: e.toString());
       _log('error', e.toString());
+      // A reconnect attempt that could not even start the core is a failed
+      // attempt too: keep the chain going (desktop; never a user cancel).
+      if (reconnect && !_native && !_userStop) _afterDrop(e.toString());
     }
   }
 
   Future<void> disconnect() async {
     _userStop = true;
-    final pending = state.reconnectAt != null;
+    final pending = state.isReconnecting;
+    final native = _nativePending;
     cancelReconnect();
+    if (native) {
+      // Cancel CoreService's own reconnect (it keeps the VPN interface
+      // and its notification while it waits).
+      _nativePending = false;
+      await ref.read(backendProvider).stop();
+      _onStopped();
+      return;
+    }
     if (state.state == CoreState.idle || state.state == CoreState.stopped) return;
     if (pending && state.state == CoreState.error) {
       state = CoreStatus(state: CoreState.stopped, version: state.version);
@@ -986,3 +1176,14 @@ class CoreController extends Notifier<CoreStatus> {
 }
 
 final coreProvider = NotifierProvider<CoreController, CoreStatus>(CoreController.new);
+
+/// The version the bundled core binary reports (`{"cmd":"version"}`), for
+/// the about page while no core is running. Empty when it can't be asked.
+final bundledCoreVersionProvider = FutureProvider<String>((ref) async {
+  try {
+    final r = await ref.read(backendProvider).oneShot(const {'cmd': 'version'});
+    return r.ok ? (r.version ?? '') : '';
+  } catch (_) {
+    return '';
+  }
+});

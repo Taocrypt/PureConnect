@@ -13,6 +13,7 @@ import 'app_icon.dart';
 import 'desktop_window.dart';
 import 'notify.dart';
 import 'protocol.dart';
+import 'system_accent.dart';
 
 /// Desktop window + tray behaviour (Windows / macOS / Linux): the tray (menu
 /// bar) icon with status, connect/disconnect, traffic mode and profile
@@ -87,6 +88,10 @@ class DesktopShell {
       case 'activate':
         // Shown again by a second launch / the Dock icon.
         DesktopWindow.hidden.value = false;
+      case 'accentChanged':
+        // The user picked another accent colour (Windows personalisation,
+        // macOS appearance settings): read it again.
+        _ref?.invalidate(systemAccentProvider);
     }
     return null;
   }
@@ -183,9 +188,58 @@ class DesktopShell {
     }
   }
 
+  /// What the detached core's own tray shows while the UI is gone: the
+  /// chosen app icon, 显示主窗口 / 断开连接 / 退出, and the tooltip
+  /// `PureConnect · <status> · <profile>` (see core/bridge/tray.go).
+  Map<String, dynamic>? lightweightTrayPlan() {
+    final ref = _ref;
+    if (ref == null || !DesktopWindow.isDesktop) return null;
+    return trayPlanFor(
+      s: _s,
+      icon: ref.read(settingsProvider).appIcon,
+      profile: ref.read(coreProvider).profileName,
+      exe: Platform.resolvedExecutable,
+      env: Platform.environment,
+    );
+  }
+
+  @visibleForTesting
+  static Map<String, dynamic> trayPlanFor({
+    required S s,
+    required String icon,
+    required String profile,
+    required String exe,
+    Map<String, String> env = const {},
+    String? iconFile,
+  }) {
+    const keep = [
+      'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_CURRENT_DESKTOP',
+      'XDG_SESSION_TYPE', 'XDG_DATA_DIRS', 'HOME', 'LANG', 'LC_ALL', 'XAUTHORITY', 'USER',
+    ];
+    return {
+      'exe': exe,
+      'icon': iconFile ?? trayIconFile(icon),
+      'title': 'PureConnect',
+      'profile': profile,
+      'show': s.t('tray_show'),
+      'disconnect': s.t('tray_disconnect'),
+      'quit': s.t('tray_quit'),
+      'status': {
+        'connected': s.t('connected'),
+        'connecting': s.t('connecting'),
+        'stopping': s.t('stopping'),
+        'error': s.t('disconnected'),
+        'stopped': s.t('disconnected'),
+      },
+      // Linux / macOS: for a helper a root (TUN) core starts as the user.
+      if (!Platform.isWindows) 'env': {for (final k in keep) if (env[k] != null && env[k]!.isNotEmpty) k: env[k]!},
+    };
+  }
+
   /// Lightweight mode: the window has been hidden long enough. Hands the
   /// session to the core (which keeps running and will restore the system
-  /// proxy itself) and exits the whole UI process. No tray icon remains;
+  /// proxy itself) and exits the whole UI process. The core then shows its
+  /// own tray icon (显示主窗口 / 断开连接 / 退出) until a UI re-attaches;
   /// launching the app again re-attaches. Stays open when the core can't
   /// take over (not connected, challenge pending, refused).
   Future<void> exitLightweight() async {
@@ -195,7 +249,7 @@ class DesktopShell {
       DesktopWindow.hidden.value = false;
       return;
     }
-    if (!await ref.read(coreProvider.notifier).enterLightweight()) return;
+    if (!await ref.read(coreProvider.notifier).enterLightweight(tray: lightweightTrayPlan())) return;
     _quitting = true;
     try {
       await Tray.instance.hide().timeout(const Duration(seconds: 2));

@@ -8,10 +8,16 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Vibrate on an unexpected disconnect; keep the CPU awake for an auto-reconnect countdown. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- In-app update: hand the downloaded APK to the package installer. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Logs and debug files go to Download/PureConnect; only Android 9 and older need this. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
 
     <application
+        android:requestLegacyExternalStorage="true"
         android:label="PureConnect"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
@@ -125,6 +131,15 @@
             <action android:name="android.intent.action.VIEW"/>
             <category android:name="android.intent.category.BROWSABLE"/>
             <data android:scheme="http"/>
+        </intent>
+        <!-- Open the feedback QQ group directly in QQ / TIM. -->
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="mqqopensdkapi"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="mqqapi"/>
         </intent>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT"/>

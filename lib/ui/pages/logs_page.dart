@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:prism_ui/prism_ui.dart';
 
+import '../../core/log_dir.dart';
 import '../../core/protocol.dart';
 import '../../l10n/strings.dart';
 import '../../state/providers.dart';
@@ -61,9 +63,23 @@ class _LogsPageState extends ConsumerState<LogsPage> {
           tooltip: context.tr('export_logs'),
           onPressed: () async {
             final text = logs.map((e) => '${_ts(e.time)} [${e.level}] ${e.message}').join('\n');
+            final name = 'pureconnect-${DateTime.now().millisecondsSinceEpoch ~/ 1000}.log';
+            // Android: straight into Download/PureConnect.
+            final dir = Platform.isAndroid ? await resolvePublicLogDir(request: true) : null;
+            if (dir != null) {
+              try {
+                final f = File('$dir/$name');
+                await f.writeAsString('$text\n');
+                await scanPublicFile(f.path);
+                if (context.mounted) {
+                  showToast(context, context.tr('saved_to', {'path': '$publicLogDirLabel/$name'}), level: BannerLevel.success);
+                }
+                return;
+              } catch (_) {}
+            }
             try {
               final r = await FilePicker.saveFile(
-                fileName: 'pureconnect-${DateTime.now().millisecondsSinceEpoch ~/ 1000}.log',
+                fileName: name,
                 bytes: Uint8List.fromList(utf8.encode('$text\n')),
                 mimeType: 'text/plain',
               );

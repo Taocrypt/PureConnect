@@ -24,13 +24,30 @@ import (
 	"github.com/mythologyli/zju-connect/internal/hook_func"
 )
 
-// Set with -ldflags "-X main.coreVersion=... -X main.upstreamVersion=..."
+// bridgeVersion is the version of this core (the bridge in core/bridge and
+// its patches), independent of the app's version: bump it whenever the
+// core's behaviour or protocol changes.
+const bridgeVersion = "1.1.0"
+
+// Set by core/build.sh with -ldflags "-X main.coreBuild=... -X
+// main.upstreamVersion=...": coreBuild is the git tree hash of core/ (bridge
+// sources, patches, build script and the pinned upstream commit), so two
+// cores with the same coreBuild were built from the same sources.
 var (
-	coreVersion     = "dev"
+	coreBuild       = "dev"
 	upstreamVersion = "unknown"
 )
 
+// coreVersion is what hello / version report:
+// "<bridgeVersion>+<coreBuild> (zju-connect <upstream>)".
+func coreVersion() string {
+	return bridgeVersion + "+" + coreBuild + " (zju-connect " + upstreamVersion + ")"
+}
+
 func main() {
+	if isTrayHelper(os.Args[1:]) {
+		os.Exit(runTrayHelper())
+	}
 	var protocolIn io.Reader = os.Stdin
 	var protocolOut io.Writer = os.Stdout
 	// --dial host:port --token T: the protocol runs over a loopback TCP
@@ -59,7 +76,7 @@ func main() {
 	flows = newFlowTracker(em)
 	startTrafficLoop(em)
 
-	em.emit(Event{Type: "hello", Version: coreVersion + " (zju-connect " + upstreamVersion + ")", ProtocolVersion: protocolVersion})
+	em.emit(Event{Type: "hello", Version: coreVersion(), ProtocolVersion: protocolVersion})
 
 	var handler *uiChallengeHandler
 	var handlerMu sync.Mutex
@@ -138,14 +155,19 @@ func main() {
 			commands <- cmd
 		}
 	}
+	hub.mu.Lock()
+	hub.onTrayExit = func() { go shutdown(0) }
+	hub.mu.Unlock()
 	hub.onClient = func(c net.Conn) {
 		readCommands(c, em, func(cmd Command) { dispatch(cmd, false) })
 	}
 	go func() {
 		readCommands(protocolIn, em, func(cmd Command) { dispatch(cmd, true) })
 		if hub.isDetached() {
-			// Lightweight mode: the UI exited on purpose; keep the VPN up.
+			// Lightweight mode: the UI exited on purpose; keep the VPN up,
+			// with a tray icon while no UI is around.
 			em.dropPrimary()
+			hub.primaryLeft()
 			return
 		}
 		// The UI went away: finish queued commands, then exit (never outlive it).
@@ -156,7 +178,7 @@ func main() {
 	for cmd := range commands {
 		switch cmd.Cmd {
 		case "version":
-			em.emit(Event{Type: "result", OK: true, Version: coreVersion + " (zju-connect " + upstreamVersion + ")"})
+			em.emit(Event{Type: "result", OK: true, Version: coreVersion()})
 
 		case "auth_info":
 			conf, err := loadConfig(cmd.Config)

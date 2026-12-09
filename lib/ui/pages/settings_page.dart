@@ -9,7 +9,8 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/app_icon.dart';
 import '../../core/autostart.dart';
-import '../../core/config_builder.dart' show debugDir;
+import '../../core/config_builder.dart' show debugDir, internalDebugDir;
+import '../../core/log_dir.dart';
 import '../../core/extra_args.dart';
 import '../../core/lightweight.dart';
 import '../../core/system_proxy.dart';
@@ -431,13 +432,24 @@ class _DebugFilesPageState extends ConsumerState<DebugFilesPage> {
 
   void _load() {
     try {
-      final l = _dir.existsSync() ? _dir.listSync().whereType<File>().toList() : <File>[];
-      l.sort((a, b) => b.path.compareTo(a.path));
+      final dirs = {_dir.path, internalDebugDir(ref.read(dataDirProvider))}.map(Directory.new);
+      final l = [
+        for (final d in dirs)
+          if (d.existsSync())
+            ...d.listSync().whereType<File>().where((f) => !p.basename(f.path).startsWith('pureconnect-') || !p.basename(f.path).endsWith('.log') || p.basename(f.path).endsWith('.keys.log')),
+      ];
+      l.sort((a, b) => p.basename(b.path).compareTo(p.basename(a.path)));
       setState(() => _files = l);
     } catch (_) {}
   }
 
   Future<void> _export(File f) async {
+    // Already in Download/PureConnect: just say where it is.
+    final pub = publicLogDir;
+    if (pub != null && p.isWithin(pub, f.path)) {
+      showToast(context, context.tr('saved_to', {'path': '$publicLogDirLabel/${p.basename(f.path)}'}));
+      return;
+    }
     try {
       final r = await FilePicker.saveFile(fileName: p.basename(f.path), bytes: await f.readAsBytes());
       if (r != null && mounted) showToast(context, context.tr('saved'), level: BannerLevel.success);
@@ -585,6 +597,15 @@ class _AppSettings extends ConsumerWidget {
         value: s.notifications,
         onChanged: (v) => n.update((x) => x.notifications = v),
       ),
+      // Vibration comes from CoreService, which only exists on Android.
+      if (Platform.isAndroid)
+        SwitchTile(
+          glyph: AppGlyphs.warning,
+          title: context.tr('vibrate_on_drop'),
+          subtitle: context.tr('vibrate_on_drop_desc'),
+          value: s.vibrateOnDrop,
+          onChanged: (v) => n.update((x) => x.vibrateOnDrop = v),
+        ),
       // Android's "background behaviour"; desktop has it next to the tray.
       if (Platform.isAndroid) ...lightweightTiles(context, s, n),
       if (Platform.isAndroid)

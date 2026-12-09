@@ -497,4 +497,14 @@ class AndroidCoreBackend implements CoreBackend {
   /// Lightweight mode: finish the activity (the Flutter engine goes away);
   /// CoreService and its notification stay.
   Future<void> exitUi() => _method.invokeMethod('exitUi');
+
+  /// Hands CoreService what it needs to reconnect and alert on its own
+  /// (auto reconnect, delay, max attempts, notifications, vibration). It
+  /// keeps the last policy in its own preferences, so a session the UI is
+  /// no longer around for still follows it.
+  Future<void> setReconnectPolicy(Map<String, dynamic> policy) async {
+    try {
+      await _method.invokeMethod('setReconnectPolicy', jsonEncode(policy));
+    } catch (_) {}
+  }
 }

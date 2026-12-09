@@ -1,12 +1,10 @@
-import 'dart:io';
-
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:prism_ui/prism_ui.dart';
 
-import 'core/desktop_window.dart';
+import 'core/system_accent.dart';
 import 'l10n/ui_localizations.dart';
 import 'models/settings.dart' as m;
 import 'state/providers.dart';
@@ -14,6 +12,8 @@ import 'ui/home_shell.dart';
 import 'ui/window_frame.dart';
 import 'ui/tour/guide_tour.dart';
 import 'ui/kit/dashboard_kit.dart';
+
+export 'core/system_accent.dart' show systemAccentProvider;
 
 /// FlClash's default primary (iOS blue) and colour style.
 const defaultSeed = 0xFF007AFF;
@@ -101,7 +101,7 @@ class ZjuConnectApp extends ConsumerWidget {
       localizationsDelegates: const [
         AppUiLocalizations.delegate,
         GlobalWidgetsLocalizations.delegate,
-        // Only for Flutter's licence page (Material), opened from 关于.
+        // Material strings, for any Material widget Flutter itself shows.
         GlobalMaterialLocalizations.delegate,
       ],
       builder: (context, child) {
@@ -149,21 +149,3 @@ class ZjuConnectApp extends ConsumerWidget {
   }
 }
 
-/// System accent colour used as the seed while following the system: the
-/// Android 12+ wallpaper colour, the Windows accent (DWM colorization) or the
-/// macOS accent colour. Linux has none (null).
-final systemAccentProvider = FutureProvider<Color?>((ref) async {
-  try {
-    final int? v;
-    if (Platform.isAndroid) {
-      v = await const MethodChannel('zju_connect/core').invokeMethod<int>('systemAccent');
-    } else if (Platform.isWindows || Platform.isMacOS) {
-      v = await DesktopWindow.channel.invokeMethod<int>('systemAccent');
-    } else {
-      v = null;
-    }
-    return v == null ? null : Color(v | 0xFF000000);
-  } catch (_) {
-    return null;
-  }
-});

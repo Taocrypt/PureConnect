@@ -6,7 +6,9 @@
 #   core/build.sh linux-amd64 windows-amd64 darwin-arm64 ...
 #
 # Env: ZJU_CONNECT_REF (default pinned commit), ZJU_CONNECT_DIR (checkout dir),
-#      CORE_VERSION (version string baked into the core; default git describe),
+#      CORE_BUILD (build id baked into the core; default: git tree hash of core/,
+#      plus -dirty with local changes; the core's own version is bridgeVersion
+#      in core/bridge/main.go),
 #      ANDROID_NDK_HOME (needed for armeabi-v7a / x86_64), REQUIRE_NDK=1 (fail
 #      instead of skipping those ABIs; CI sets it so no stale .so is shipped)
 set -euo pipefail
@@ -15,7 +17,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REF="${ZJU_CONNECT_REF:-8576e7a16076c4175d6dbe276573a353cf7260be}"
 SRC="${ZJU_CONNECT_DIR:-$ROOT/core/.upstream}"
 OUT="$ROOT/core/dist"
-CORE_VERSION="${CORE_VERSION:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)}"
+core_build() { # the core's sources, not the app version
+  local h
+  h="$(git -C "$ROOT" rev-parse --short=7 HEAD:core 2>/dev/null)" || { echo dev; return; }
+  if [ -n "$(git -C "$ROOT" status --porcelain -- core/bridge core/patches core/build.sh 2>/dev/null)" ]; then
+    h="$h-dirty"
+  fi
+  echo "$h"
+}
+CORE_BUILD="${CORE_BUILD:-$(core_build)}"
 
 if [ ! -d "$SRC/.git" ]; then
   git clone https://github.com/Mythologyli/zju-connect.git "$SRC"
@@ -28,17 +38,27 @@ for p in "$ROOT"/core/patches/*.patch; do
   [ -e "$p" ] || continue
   (cd "$SRC" && (git apply --check "$p" 2>/dev/null && git apply "$p" && echo ">> applied $(basename "$p")") || true)
 done
+# Lightweight-mode tray helper (core/bridge/tray*.go): fyne.io/systray,
+# Apache-2.0 (pure Go on Windows / Linux, cgo on macOS).
+SYSTRAY_VERSION=v1.12.2
+if ! grep -q "fyne.io/systray $SYSTRAY_VERSION" "$SRC/go.mod"; then
+  (cd "$SRC" && go get "fyne.io/systray@$SYSTRAY_VERSION")
+fi
 rm -rf "$SRC/cmd/zjuconnect-core"
 mkdir -p "$SRC/cmd/zjuconnect-core"
 cp "$ROOT"/core/bridge/*.go "$SRC/cmd/zjuconnect-core/"
 
-LDFLAGS="-s -w -X main.coreVersion=$CORE_VERSION -X main.upstreamVersion=$UPSTREAM_VERSION"
+LDFLAGS="-s -w -X main.coreBuild=$CORE_BUILD -X main.upstreamVersion=$UPSTREAM_VERSION"
 
 build() { # goos goarch [goarm] outfile
   local goos=$1 goarch=$2 goarm=$3 out=$4
   echo ">> $goos/$goarch${goarm:+ v$goarm} -> ${out#$ROOT/}"
   mkdir -p "$(dirname "$out")"
-  (cd "$SRC" && CGO_ENABLED=0 GOOS=$goos GOARCH=$goarch GOARM=$goarm \
+  # macOS: cgo for the tray's status item (fyne.io/systray uses Cocoa), when
+  # building on a Mac; cross-builds elsewhere get a core without the tray.
+  local cgo=0
+  if [ "$goos" = darwin ] && [ "$(uname -s)" = Darwin ]; then cgo=1; fi
+  (cd "$SRC" && CGO_ENABLED=$cgo GOOS=$goos GOARCH=$goarch GOARM=$goarm \
     go build -trimpath -ldflags "$LDFLAGS" -o "$out" ./cmd/zjuconnect-core)
 }
 

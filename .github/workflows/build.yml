@@ -112,7 +112,6 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
           REQUIRE_NDK: '1'
-          CORE_VERSION: v${{ steps.ver.outputs.version }}
         run: core/build.sh ${{ matrix.core }}
 
       - name: Check core bundle inputs

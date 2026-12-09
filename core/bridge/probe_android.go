@@ -38,7 +38,7 @@ type probeStack struct {
 	ep    *channel.Endpoint
 	vip   net.IP
 	dns   net.IP
-	index *ipresource.Index
+	index func() *ipresource.Index
 	fp    *frontProxy
 	out   io.Writer
 	outMu *sync.Mutex
@@ -46,7 +46,7 @@ type probeStack struct {
 	stop  context.CancelFunc
 }
 
-func newProbeStack(vip, dns net.IP, index *ipresource.Index, out io.Writer, outMu *sync.Mutex) (*probeStack, error) {
+func newProbeStack(vip, dns net.IP, index func() *ipresource.Index, out io.Writer, outMu *sync.Mutex) (*probeStack, error) {
 	vip = vip.To4()
 	if vip == nil {
 		return nil, errors.New("no IPv4 virtual address")
@@ -120,10 +120,10 @@ func (p *probeStack) writeLoop() {
 }
 
 func (p *probeStack) allowed(ip net.IP, proto string, port int) bool {
-	if p.index == nil {
+	if p.index == nil || p.index() == nil {
 		return true
 	}
-	_, ok := p.index.Match(ip, proto, port)
+	_, ok := p.index().Match(ip, proto, port)
 	return ok
 }
 

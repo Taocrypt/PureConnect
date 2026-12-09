@@ -110,7 +110,8 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         self.applyBlur(enabled: enabled, dark: dark)
         result(enabled)
       case "systemAccent":
-        if let c = NSColor.controlAccentColor.usingColorSpace(.sRGB) {
+        let accent = NSColor.controlAccentColor
+        if let c = accent.usingColorSpace(.sRGB) ?? accent.usingColorSpace(.deviceRGB) {
           let a = 255, r = Int(c.redComponent * 255), g = Int(c.greenComponent * 255), b = Int(c.blueComponent * 255)
           result((a << 24) | (r << 16) | (g << 8) | b)
         } else {
@@ -130,6 +131,12 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
       }
     }
     windowChannel = channel
+    // Another accent colour picked in System Settings: Dart reads it again.
+    NotificationCenter.default.addObserver(
+      forName: NSColor.systemColorsDidChangeNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      self?.notify("accentChanged")
+    }
     MainFlutterWindow.shared = self
     self.delegate = self
 

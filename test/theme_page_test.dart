@@ -18,7 +18,7 @@ import 'package:zju_connect/ui/pages/theme_page.dart';
 
 class _IdleCore extends CoreController {
   @override
-  CoreStatus build() => const CoreStatus(version: 'v9.9.9 (zju-connect v0.9.0-21-g1a2b3c4)');
+  CoreStatus build() => const CoreStatus(version: '1.1.0+3f2a1bc (zju-connect v0.9.0-21-g1a2b3c4)');
 }
 
 Future<void> _pump(WidgetTester tester, Widget home, {Size size = const Size(1080, 2340), double dpr = 2.75}) async {
@@ -93,6 +93,9 @@ void main() {
     expect(find.text('免责声明'), findsOneWidget);
     expect(find.text('开源许可'), findsOneWidget);
     expect(find.textContaining('Telegram'), findsNothing);
+    // The upstream core is only a row in the version details, no own tile.
+    expect(find.text('上游内核'), findsNothing);
+    expect(find.text('github.com/Mythologyli/zju-connect'), findsNothing);
     await _save(tester, 'about');
   });
 
@@ -101,6 +104,13 @@ void main() {
     expect(coreVersionLabel('dev (zju-connect unknown)'), 'dev');
     expect(coreVersionLabel(' 1.0.4 '), '1.0.4');
     expect(coreVersionLabel(''), '');
+    expect(coreVersionLabel('1.1.0+3f2a1bc (zju-connect v0.9.0-21-g1a2b3c4)'), '1.1.0+3f2a1bc');
+  });
+
+  test('upstream version label is the zju-connect part', () {
+    expect(upstreamVersionLabel('1.1.0+3f2a1bc (zju-connect v0.9.0-21-g1a2b3c4)'), 'v0.9.0-21-g1a2b3c4');
+    expect(upstreamVersionLabel('dev (zju-connect unknown)'), '');
+    expect(upstreamVersionLabel('1.0.4'), '');
   });
 
   for (final width in [1080.0, 990.0]) {
@@ -116,9 +126,13 @@ void main() {
       // No app row (the header shows the app version), the core row shows
       // the core version only.
       expect(find.text('应用'), findsNothing);
-      expect(find.text('v9.9.9'), findsOneWidget);
+      expect(find.text('内核版本'), findsOneWidget);
+      expect(find.text('1.1.0+3f2a1bc'), findsOneWidget);
       expect(find.textContaining('zju-connect v0.9.0'), findsNothing);
-      for (final value in ['v9.9.9', 'Mythologyli/zju-connect', 'FlClash / prism_ui']) {
+      expect(find.text('上游内核'), findsOneWidget);
+      expect(find.text('zju-connect'), findsNothing);
+      expect(find.text('v0.9.0-21-g1a2b3c4'), findsOneWidget);
+      for (final value in ['1.1.0+3f2a1bc', 'v0.9.0-21-g1a2b3c4', 'FlClash / prism_ui']) {
         final text = tester.widget<Text>(find.text(value));
         expect(text.overflow, isNot(TextOverflow.ellipsis), reason: value);
         expect(text.maxLines, isNull, reason: value);

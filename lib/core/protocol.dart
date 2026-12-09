@@ -235,11 +235,13 @@ sealed class CoreEvent {
         return ProxyStatusEvent(j['ok'] == true, j['message'] as String? ?? '', j['error'] as String?);
       case 'detached':
         return DetachedEvent((j['port'] as num?)?.toInt() ?? 0, (j['pid'] as num?)?.toInt() ?? 0);
+      case 'reconnect':
+        return ReconnectEvent.fromJson(j);
       case 'pong':
         return PongEvent(coreStateFrom(j['state'] as String?), (j['pid'] as num?)?.toInt() ?? 0);
       case 'auth_info':
       case 'result':
-        return ResultEvent(j['ok'] == true, j['error'] as String?, j['auth_info']);
+        return ResultEvent(j['ok'] == true, j['error'] as String?, j['auth_info'], version: j['version'] as String?);
     }
     return null;
   }
@@ -400,10 +402,13 @@ class ProxyStatusEvent extends CoreEvent {
 }
 
 class ResultEvent extends CoreEvent {
-  const ResultEvent(this.ok, this.error, this.authInfo);
+  const ResultEvent(this.ok, this.error, this.authInfo, {this.version});
   final bool ok;
   final String? error;
   final Object? authInfo;
+
+  /// `version`: the core's own version string (see [HelloEvent]).
+  final String? version;
 }
 
 /// Raw stderr line or a message produced by the app itself.
@@ -431,4 +436,50 @@ class PongEvent extends CoreEvent {
   const PongEvent(this.state, this.pid);
   final CoreState state;
   final int pid;
+}
+
+/// Android: CoreService's own automatic reconnect (it runs while the UI is
+/// gone too, so the UI only mirrors it).
+enum NativeReconnectPhase {
+  /// Waiting for a usable network before the next attempt.
+  waitingNetwork,
+
+  /// The next attempt starts at [ReconnectEvent.at].
+  scheduled,
+
+  /// The core is being started again.
+  attempting,
+
+  /// No (more) reconnect: connected, cancelled by the user, or gave up.
+  stopped,
+}
+
+class ReconnectEvent extends CoreEvent {
+  const ReconnectEvent(this.phase, {this.at, this.attempt = 0, this.max = 0, this.error, this.gaveUp = false});
+
+  factory ReconnectEvent.fromJson(Map<String, dynamic> j) {
+    final at = (j['at'] as num?)?.toInt();
+    return ReconnectEvent(
+      switch (j['state']) {
+        'waiting_network' => NativeReconnectPhase.waitingNetwork,
+        'scheduled' => NativeReconnectPhase.scheduled,
+        'attempting' => NativeReconnectPhase.attempting,
+        _ => NativeReconnectPhase.stopped,
+      },
+      at: at == null || at <= 0 ? null : DateTime.fromMillisecondsSinceEpoch(at),
+      attempt: (j['attempt'] as num?)?.toInt() ?? 0,
+      max: (j['max'] as num?)?.toInt() ?? 0,
+      error: (j['error'] as String?)?.isEmpty == true ? null : j['error'] as String?,
+      gaveUp: j['gave_up'] == true,
+    );
+  }
+
+  final NativeReconnectPhase phase;
+  final DateTime? at;
+  final int attempt;
+  final int max;
+  final String? error;
+  final bool gaveUp;
+
+  bool get pending => phase == NativeReconnectPhase.waitingNetwork || phase == NativeReconnectPhase.scheduled;
 }

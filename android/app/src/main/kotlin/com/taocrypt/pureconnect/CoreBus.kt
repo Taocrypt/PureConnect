@@ -9,7 +9,9 @@ import org.json.JSONObject
  * Fan-out of core protocol lines (JSON, one per event) from [CoreService] to
  * the Flutter UI. Remembers the last hello/state/session/flows/traffic so a
  * UI that attaches later (activity recreated, app reopened after lightweight
- * mode closed it) can catch up, plus the log lines no UI has seen.
+ * mode closed it) can catch up, plus the log lines no UI has seen. A
+ * pending automatic reconnect ("reconnect" line) outlives the core's exit,
+ * so a UI opened while CoreService waits to reconnect shows it.
  */
 object CoreBus {
     private const val BACKLOG_MAX = 500
@@ -30,12 +32,27 @@ object CoreBus {
     }
 
     fun emit(line: String) {
-        val type = runCatching { JSONObject(line).optString("type") }.getOrDefault("")
+        val json = runCatching { JSONObject(line) }.getOrNull()
+        val type = json?.optString("type") ?: ""
+        val reconnectPending: Boolean
         synchronized(sticky) {
             when (type) {
-                "hello", "session", "state", "flows", "traffic" -> sticky[type] = line
-                "exit" -> sticky.clear()
+                "hello", "session", "flows", "traffic" -> sticky[type] = line
+                "state" -> {
+                    sticky[type] = line
+                    if (json?.optString("state") == "connected") sticky.remove("reconnect")
+                }
+                "reconnect" -> when (json?.optString("state")) {
+                    "waiting_network", "scheduled" -> sticky[type] = line
+                    else -> sticky.remove(type)
+                }
+                "exit" -> {
+                    val r = sticky["reconnect"]
+                    sticky.clear()
+                    if (r != null) sticky["reconnect"] = r
+                }
             }
+            reconnectPending = sticky.containsKey("reconnect")
         }
         main.post {
             val s = sink
@@ -44,7 +61,8 @@ object CoreBus {
             } else if (type == "log" || type == "raw") {
                 backlog.addLast(line)
                 while (backlog.size > BACKLOG_MAX) backlog.removeFirst()
-            } else if (type == "exit") {
+            } else if (type == "exit" && !reconnectPending) {
+                // Keep the drop's log lines for a UI opened during a reconnect.
                 backlog.clear()
             }
         }
@@ -57,7 +75,7 @@ object CoreBus {
         val lines = synchronized(sticky) { sticky.toMap() }
         main.post {
             val s = sink ?: return@post
-            for (k in listOf("hello", "state", "session")) lines[k]?.let { s.success(it) }
+            for (k in listOf("hello", "state", "session", "reconnect")) lines[k]?.let { s.success(it) }
             while (backlog.isNotEmpty()) s.success(backlog.removeFirst())
             for (k in listOf("flows", "traffic")) lines[k]?.let { s.success(it) }
         }

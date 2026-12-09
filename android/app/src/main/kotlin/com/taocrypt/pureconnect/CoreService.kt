@@ -7,13 +7,22 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.LocalServerSocket
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.LocalSocket
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
+import android.os.VibrationAttributes
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
@@ -21,8 +30,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.BufferedWriter
 import java.io.File
@@ -51,6 +62,16 @@ class CoreService : VpnService() {
         const val EXTRA_WORK_DIR = "workDir"
         private const val CHANNEL = "core"
         private const val NOTIFY_ID = 1
+        /** Drop / kicked alerts that vibrate. A channel's sound and vibration
+         *  cannot change once created, so this is a new id next to the
+         *  silent "alerts" channel (MainActivity.ALERT_CHANNEL). */
+        const val ALERT_VIBRATE_CHANNEL = "alerts_vibrate"
+        /** Session error when another VPN took the slot (errors.dart: vpn_revoked). */
+        const val REVOKED_ERROR = "VPN permission revoked: another VPN app took over"
+        private val VIBRATE_PATTERN = longArrayOf(0, 300, 200, 300)
+        /** A network without "validated" (captive portal, campus intranet
+         *  only) is used after this long anyway. */
+        private const val UNVALIDATED_GRACE_MS = 15_000L
 
         @Volatile
         var instance: CoreService? = null
@@ -68,6 +89,9 @@ class CoreService : VpnService() {
         fun stop(ctx: Context) {
             instance?.stopCore() ?: CoreBus.emit("""{"type":"state","state":"stopped"}""")
         }
+
+        /** The UI's auto reconnect / alert settings (JSON, see [ReconnectPolicy]). */
+        fun setPolicy(ctx: Context, json: String) = ReconnectPolicy.save(ctx, json)
 
         const val ACTION_PROBE = "com.taocrypt.pureconnect.PROBE"
         private val probes = java.util.concurrent.ConcurrentHashMap<Long, (Map<String, Any?>) -> Unit>()
@@ -99,6 +123,25 @@ class CoreService : VpnService() {
     private var virtualIp = ""
     @Volatile private var connected = false
 
+    // --- Native auto reconnect (works while no Flutter UI is around) ---
+    /** The last session request, started again on reconnect. */
+    private var lastStart: Triple<String, Boolean, String>? = null
+    /** The user (or another VPN taking over) ended the session: no reconnect, no alert. */
+    @Volatile private var userStop = false
+    /** This run of the core reached "connected". */
+    @Volatile private var sessionConnected = false
+    @Volatile private var lastError: String? = null
+    /** The end of this run was already judged (at its error, or at exit). */
+    @Volatile private var dropAnnounced = false
+    @Volatile private var willRetry = false
+    private var retryError: String? = null
+    /** Reconnect attempts in the current chain (reset once connected). */
+    @Volatile private var attempts = 0
+    /** Waiting for the network or the delay before the next attempt. */
+    @Volatile private var reconnecting = false
+    private var reconnectJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -111,6 +154,11 @@ class CoreService : VpnService() {
                 val config = intent.getStringExtra(EXTRA_CONFIG) ?: "{}"
                 val vpn = intent.getBooleanExtra(EXTRA_VPN, false)
                 val workDir = intent.getStringExtra(EXTRA_WORK_DIR) ?: filesDir.absolutePath
+                // A start from the UI replaces any pending automatic reconnect.
+                if (reconnecting) cancelReconnect(emitStopped = false)
+                userStop = false
+                attempts = 0
+                lastStart = Triple(config, vpn, workDir)
                 if (job?.isActive == true) {
                     pendingStart = Triple(config, vpn, workDir)
                     if (process != null) stopCore()
@@ -126,7 +174,7 @@ class CoreService : VpnService() {
                     val r = probeOwner(port)
                     probes.remove(id)?.invoke(r)
                     // Started only for the probe: go away again.
-                    if (process == null && job?.isActive != true) stopSelf()
+                    if (process == null && job?.isActive != true && !reconnecting) stopSelf()
                 }
             }
             else -> stopSelf() // restarted by the system without a request
@@ -135,8 +183,22 @@ class CoreService : VpnService() {
     }
 
     override fun onRevoke() {
-        // Another VPN took over or the user revoked the permission.
+        // Another VPN took over or the user revoked the permission: the
+        // user's choice, so neither reconnect nor alert.
+        // Another VPN took over or the user revoked the permission: never
+        // reconnect (that would fight the other VPN), but tell the user.
+        CoreBus.raw("VPN permission revoked (another VPN took over?); not reconnecting", "warning")
+        val wasActive = isRunning()
         stopCore()
+        if (wasActive) {
+            CoreBus.emit(JSONObject().put("type", "state").put("state", "error")
+                .put("error", REVOKED_ERROR).toString())
+            val p = ReconnectPolicy.load(this)
+            if (p.notifications) {
+                showAlert(getString(R.string.notify_revoked_title), humanize(REVOKED_ERROR), vibrate = p.vibrate)
+            }
+            if (p.vibrate && !quietMode() && !(p.notifications && alertWillVibrate())) vibrateNow()
+        }
     }
 
     override fun onDestroy() {
@@ -166,7 +228,12 @@ class CoreService : VpnService() {
     private fun otherVpnActive(): Boolean {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return false
         @Suppress("DEPRECATION")
-        return cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true }
+        return cm.allNetworks.any { n ->
+            val c = cm.getNetworkCapabilities(n) ?: return@any false
+            c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                // Our own interface kept up across a reconnect is not "another" VPN.
+                !(tun != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && c.ownerUid == android.os.Process.myUid())
+        }
     }
 
     /**
@@ -177,6 +244,9 @@ class CoreService : VpnService() {
      * until traffic flows over the physical network again.
      */
     private fun takeOverOtherVpn() {
+        // Reconnecting with our interface still up (Android < 10 cannot tell
+        // whose VPN it is): taking over would only replace our own.
+        if (tun != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         if (!otherVpnActive()) return
         CoreBus.raw("Another VPN is active; taking over before login", "warn")
         try {
@@ -292,6 +362,12 @@ class CoreService : VpnService() {
             finish()
             return
         }
+        sessionConnected = false
+        lastError = null
+        dropAnnounced = false
+        willRetry = false
+        // Proxy-only session: an interface kept from a VPN session must go.
+        if (!vpn) closeTun()
         if (vpn) takeOverOtherVpn()
         val config = JSONObject(configJson)
         // App-only key: packages kept out of the VPN (the front proxy app, so
@@ -314,6 +390,13 @@ class CoreService : VpnService() {
             systemDns()?.let { config.put("local_dns_server", it) }
         }
 
+        // Disconnect pressed while this run was still getting ready (taking
+        // over another VPN, or an automatic reconnect about to start).
+        if (userStop) {
+            CoreBus.emit("""{"type":"state","state":"stopped"}""")
+            finish()
+            return
+        }
         val socketName = "zjuconnect-tun-${android.os.Process.myPid()}-${System.nanoTime()}"
         if (vpn) fdServer = LocalServerSocket(socketName)
 
@@ -346,19 +429,21 @@ class CoreService : VpnService() {
             when (ev.optString("type")) {
                 "tun_request" -> scope.launch { establishTun(ev.optJSONObject("session")) }
                 "state" -> when (ev.optString("state")) {
-                    "connected" -> { connected = true; showConnected(0, 0, 0, 0) }
+                    "connected" -> {
+                        connected = true
+                        sessionConnected = true
+                        if (attempts > 0) CoreBus.raw("Auto reconnect: connected again after $attempts attempt(s)")
+                        attempts = 0
+                        releaseWakeLock()
+                        showConnected(0, 0, 0, 0)
+                    }
                     "error" -> {
                         connected = false
-                        // Kicked by a sign-in on another device: say so even
-                        // when no UI is around (the core then stops itself).
-                        val err = ev.optString("error")
-                        if (err.contains("kicked offline")) {
-                            showKicked()
-                        } else if (!CoreBus.uiAttached && err.isNotEmpty()) {
-                            // Lightweight mode closed the UI: nobody else
-                            // would tell the user the VPN went down.
-                            showAlert(getString(R.string.notify_dropped_bg, err))
-                        }
+                        // The core stops itself after an error: judge the
+                        // drop now, so the UI hears "reconnecting" before
+                        // it sees the session stop.
+                        lastError = ev.optString("error").ifEmpty { null }
+                        announceDrop(lastError)
                     }
                     "stopping", "stopped" -> connected = false
                 }
@@ -374,6 +459,7 @@ class CoreService : VpnService() {
             }
         }
         val code = runCatching { proc.waitFor() }.getOrDefault(-1)
+        if (!dropAnnounced) announceDrop(lastError ?: if (code != 0) "core exited with code $code" else null)
         CoreBus.emit("""{"type":"exit","code":$code}""")
         finish()
     }
@@ -432,7 +518,11 @@ class CoreService : VpnService() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) b.setMetered(false)
             }
             val pfd = b.establish() ?: error("VpnService.establish() returned null (permission revoked?)")
+            // Reconnect: the interface kept from the last session stayed up
+            // (traffic waited instead of leaking); the new one replaces it.
+            val old = tun
             tun = pfd
+            if (old != null) runCatching { old.close() }
 
             val server = fdServer ?: error("fd socket not ready")
             // accept() is blocking and not cancellable: close the server socket
@@ -456,7 +546,9 @@ class CoreService : VpnService() {
             CoreBus.raw("TUN established (${session.optString("ip")}, ${routes?.length() ?: 0} routes)")
         } catch (e: Exception) {
             CoreBus.emit(JSONObject().put("type", "state").put("state", "error").put("error", "TUN: ${e.message}").toString())
-            stopCore()
+            lastError = "TUN: ${e.message}"
+            announceDrop(lastError)
+            stopCore(user = false)
         }
     }
 
@@ -475,12 +567,19 @@ class CoreService : VpnService() {
         }
     }
 
-    /** A session is running or starting (the UI may have been closed meanwhile). */
-    fun isRunning() = process != null || job?.isActive == true
+    /** A session is running, starting, or about to reconnect (the UI may have been closed meanwhile). */
+    fun isRunning() = process != null || job?.isActive == true || reconnecting
 
-    fun stopCore() {
+    /** [user]: the user (or the system revoking the VPN) ends the session,
+     *  which also cancels a pending automatic reconnect. */
+    fun stopCore(user: Boolean = true) {
+        if (user) userStop = true
         val proc = process
         if (proc == null) {
+            if (user && (reconnecting || reconnectJob?.isActive == true)) {
+                cancelReconnect(emitStopped = true)
+                CoreBus.raw("Auto reconnect cancelled")
+            }
             finish()
             return
         }
@@ -490,9 +589,12 @@ class CoreService : VpnService() {
         }
     }
 
-    private fun finish() {
+    private fun closeTun() {
         runCatching { tun?.close() }
         tun = null
+    }
+
+    private fun finish() {
         runCatching { fdServer?.close() }
         fdServer = null
         process = null
@@ -500,6 +602,8 @@ class CoreService : VpnService() {
         val next = pendingStart
         if (next != null) {
             pendingStart = null
+            userStop = false
+            willRetry = false
             val prev = job
             job = scope.launch {
                 prev?.join()
@@ -507,13 +611,268 @@ class CoreService : VpnService() {
             }
             return
         }
+        if (willRetry && !userStop && lastStart != null) {
+            willRetry = false
+            // Keep the service, its notification and the VPN interface.
+            scheduleReconnect(retryError)
+            return
+        }
+        if (willRetry) emitReconnect("stopped")
+        willRetry = false
+        if (reconnecting) return // a reconnect is already waiting (finish ran twice)
+        releaseWakeLock()
+        closeTun()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     // ---------------------------------------------------------------------
+    // Auto reconnect
 
-    private fun notification(text: String, title: String = "PureConnect", sub: String? = null): Notification {
+    /**
+     * Judges how this run ended (once per run): alert and vibrate when a
+     * connected session dropped, and decide whether to reconnect. Mirrors
+     * Dart `decideAfterDrop` (lib/core/reconnect.dart).
+     */
+    @Synchronized
+    private fun announceDrop(error: String?) {
+        if (dropAnnounced) return
+        dropAnnounced = true
+        willRetry = false
+        if (userStop) return
+        val p = ReconnectPolicy.load(this)
+        val wasConnected = sessionConnected
+        val retrying = attempts > 0
+        val kicked = error != null && ErrorRules.key(error) == "kicked"
+        val canRetry = (wasConnected || retrying) && p.autoReconnect &&
+            ErrorRules.isReconnectable(error) && attempts < p.maxAttempts
+        // Once per drop: never for a failed retry.
+        if (wasConnected || kicked) alertDrop(error, kicked, canRetry, p)
+        if (!wasConnected && !retrying) return
+        if (!canRetry) {
+            if (retrying) {
+                val why = error?.let { humanize(it) } ?: ""
+                CoreBus.raw("Auto reconnect gave up after $attempts attempt(s)", "warning")
+                if (p.notifications) showAlert(getString(R.string.notify_reconnect_gave_up), why, vibrate = false)
+                emitReconnect("stopped", error = error, gaveUp = true)
+            }
+            attempts = 0
+            return
+        }
+        willRetry = true
+        retryError = error
+        val next = attempts + 1
+        // Tell the UI right away (it is about to see the session stop).
+        if (networkState() == 0) {
+            emitReconnect("waiting_network", attempt = next, max = p.maxAttempts, error = error)
+        } else {
+            val d = ReconnectPolicy.backoffDelay(p.delaySec, next)
+            emitReconnect("scheduled", at = System.currentTimeMillis() + d * 1000L, attempt = next, max = p.maxAttempts, error = error)
+        }
+    }
+
+    private fun scheduleReconnect(error: String?) {
+        val start = lastStart ?: return
+        reconnecting = true
+        val prev = job
+        val j = scope.launch {
+            prev?.join()
+            val p = ReconnectPolicy.load(this@CoreService)
+            val attempt = attempts + 1
+            if (networkState() == 0) {
+                emitReconnect("waiting_network", attempt = attempt, max = p.maxAttempts, error = error)
+                CoreBus.raw("Auto reconnect: waiting for the network", "warning")
+                updateNotification(getString(R.string.notify_waiting_network), getString(R.string.notify_reconnect_title))
+                awaitNetwork()
+                if (!reconnecting || userStop) return@launch
+                CoreBus.raw("Network is back")
+            }
+            val delaySec = ReconnectPolicy.backoffDelay(p.delaySec, attempt)
+            val at = System.currentTimeMillis() + delaySec * 1000L
+            attempts = attempt
+            // Keep the CPU awake for the countdown and the attempt: with the
+            // screen off the timer would otherwise wait for the next wake-up.
+            acquireWakeLock(delaySec * 1000L + 120_000L)
+            emitReconnect("scheduled", at = at, attempt = attempt, max = p.maxAttempts, error = error)
+            CoreBus.raw(getString(R.string.notify_reconnect_in, delaySec, attempt, p.maxAttempts), "warning")
+            updateNotification(getString(R.string.notify_reconnect_in, delaySec, attempt, p.maxAttempts),
+                getString(R.string.notify_reconnect_title), countdownTo = at)
+            delay(delaySec * 1000L)
+            if (!reconnecting || userStop) return@launch
+            reconnecting = false
+            emitReconnect("attempting", attempt = attempt, max = p.maxAttempts)
+            CoreBus.raw("Auto reconnect: attempt $attempt/${p.maxAttempts}, connecting to $serverLabel")
+            updateNotification(getString(R.string.notify_connecting))
+            runCore(start.first, start.second, start.third)
+        }
+        reconnectJob = j
+        job = j
+    }
+
+    /** Drops a pending reconnect (the user disconnected or started anew). */
+    private fun cancelReconnect(emitStopped: Boolean) {
+        reconnecting = false
+        willRetry = false
+        attempts = 0
+        val j = reconnectJob
+        reconnectJob = null
+        // Not while it runs a core: that one is stopped the usual way.
+        if (process == null) j?.cancel()
+        releaseWakeLock()
+        emitReconnect("stopped")
+        if (emitStopped) CoreBus.emit("""{"type":"state","state":"stopped"}""")
+    }
+
+    private fun emitReconnect(state: String, at: Long = 0, attempt: Int = 0, max: Int = 0, error: String? = null, gaveUp: Boolean = false) {
+        CoreBus.emit(JSONObject().put("type", "reconnect").put("state", state).put("at", at)
+            .put("attempt", attempt).put("max", max).put("error", error ?: "").put("gave_up", gaveUp).toString())
+    }
+
+    /** 0 = no usable network, 1 = one without "validated", 2 = validated. */
+    private fun networkState(): Int {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return 2
+        var best = 0
+        @Suppress("DEPRECATION")
+        for (n in cm.allNetworks) {
+            val c = cm.getNetworkCapabilities(n) ?: continue
+            if (c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            if (!c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            if (c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return 2
+            best = 1
+        }
+        return best
+    }
+
+    /**
+     * Suspends until a non-VPN network with internet is up and validated
+     * (or has been up without validation for [UNVALIDATED_GRACE_MS]: a
+     * campus intranet may never validate). Woken by a NetworkCallback, with
+     * a slow poll as a fallback, so offline time does not use up attempts.
+     */
+    private suspend fun awaitNetwork() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val signal = Channel<Unit>(Channel.CONFLATED)
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { signal.trySend(Unit) }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) { signal.trySend(Unit) }
+            override fun onLost(network: Network) { signal.trySend(Unit) }
+        }
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val registered = runCatching { cm.registerNetworkCallback(req, cb) }.isSuccess
+        try {
+            var unvalidatedSince = 0L
+            while (reconnecting && !userStop) {
+                when (networkState()) {
+                    2 -> return
+                    1 -> {
+                        val now = System.currentTimeMillis()
+                        if (unvalidatedSince == 0L) unvalidatedSince = now
+                        if (now - unvalidatedSince >= UNVALIDATED_GRACE_MS) return
+                    }
+                    else -> unvalidatedSince = 0L
+                }
+                withTimeoutOrNull(if (unvalidatedSince != 0L) 3_000L else 30_000L) { signal.receive() }
+            }
+        } finally {
+            if (registered) runCatching { cm.unregisterNetworkCallback(cb) }
+        }
+    }
+
+    private fun acquireWakeLock(timeoutMs: Long) {
+        runCatching {
+            val wl = wakeLock ?: getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PureConnect:reconnect")
+                .also { it.setReferenceCounted(false); wakeLock = it }
+            wl.acquire(timeoutMs)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+    }
+
+    /** Readable message for a core error, in the system language. */
+    private fun humanize(error: String): String {
+        val res = ErrorRules.key(error)?.let { ErrorRules.messages[it] }
+        if (res != null) return getString(res)
+        val root = error.substringAfterLast(": ").ifEmpty { error }
+        return if (root.length > 160) root.take(157) + "…" else root
+    }
+
+    /** One alert per unexpected drop (or kick), with vibration when on. */
+    private fun alertDrop(error: String?, kicked: Boolean, retrying: Boolean, p: ReconnectPolicy) {
+        val reason = when {
+            kicked -> getString(R.string.notify_kicked)
+            error != null -> humanize(error)
+            else -> ""
+        }
+        val next = when {
+            !retrying -> ""
+            networkState() == 0 -> getString(R.string.notify_waiting_network)
+            else -> getString(R.string.notify_reconnecting_short,
+                ReconnectPolicy.backoffDelay(p.delaySec, attempts + 1))
+        }
+        val body = listOf(reason, next).filter { it.isNotEmpty() }.joinToString("\n")
+        CoreBus.raw("Disconnected unexpectedly${if (retrying) "; reconnecting" else ""}", "warning")
+        if (p.notifications) {
+            showAlert(getString(if (kicked) R.string.notify_kicked_title else R.string.notify_dropped), body, vibrate = p.vibrate)
+        }
+        // Do Not Disturb and silent mode are respected (user, 2026-12-09).
+        // Otherwise, when the channel will not vibrate (notifications off or
+        // blocked, channel turned down), vibrate directly.
+        if (p.vibrate && !quietMode() && !(p.notifications && alertWillVibrate())) vibrateNow()
+    }
+
+    /** Whether a notification on [ALERT_VIBRATE_CHANNEL] would vibrate now. */
+    private fun alertWillVibrate(): Boolean {
+        val nm = getSystemService(NotificationManager::class.java) ?: return false
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return false
+        if (!nm.areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = nm.getNotificationChannel(ALERT_VIBRATE_CHANNEL) ?: return false
+            if (ch.importance < NotificationManager.IMPORTANCE_DEFAULT || !ch.shouldVibrate()) return false
+        }
+        return true
+    }
+
+    /** Do Not Disturb is on or the phone is in silent mode: no vibration. */
+    private fun quietMode(): Boolean {
+        val nm = getSystemService(NotificationManager::class.java)
+        if (nm != null && nm.currentInterruptionFilter > NotificationManager.INTERRUPTION_FILTER_ALL) return true
+        val am = getSystemService(AudioManager::class.java)
+        return am != null && am.ringerMode == AudioManager.RINGER_MODE_SILENT
+    }
+
+    /** One-shot pattern as a notification-class vibration (callers check
+     *  [quietMode] first, and the system also honours DND for this usage). */
+    @Suppress("DEPRECATION")
+    private fun vibrateNow() {
+        runCatching {
+            val v: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                getSystemService(VibratorManager::class.java)?.defaultVibrator
+            } else {
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (v == null || !v.hasVibrator()) return
+            if (Build.VERSION.SDK_INT >= 33) {
+                v.vibrate(VibrationEffect.createWaveform(VIBRATE_PATTERN, -1),
+                    VibrationAttributes.createForUsage(VibrationAttributes.USAGE_NOTIFICATION))
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                v.vibrate(VibrationEffect.createWaveform(VIBRATE_PATTERN, -1),
+                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build())
+            } else {
+                v.vibrate(VIBRATE_PATTERN, -1)
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+
+    private fun notification(text: String, title: String = "PureConnect", sub: String? = null, countdownTo: Long? = null): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(CHANNEL) == null) {
             nm.createNotificationChannel(NotificationChannel(CHANNEL, "PureConnect", NotificationManager.IMPORTANCE_LOW))
@@ -522,7 +881,7 @@ class CoreService : VpnService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val stop = PendingIntent.getService(this, 1, Intent(this, CoreService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        return NotificationCompat.Builder(this, CHANNEL)
+        val b = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(text)
@@ -532,29 +891,40 @@ class CoreService : VpnService() {
             .setOngoing(true)
             .setContentIntent(open)
             .addAction(0, getString(R.string.notify_stop), stop)
-            .build()
+        if (countdownTo != null) {
+            // Live countdown to the next reconnect attempt.
+            b.setWhen(countdownTo).setShowWhen(true).setUsesChronometer(true).setChronometerCountDown(true)
+        }
+        return b.build()
     }
 
-    private fun showKicked() = showAlert(getString(R.string.notify_kicked))
-
-    private fun showAlert(text: String) {
+    private fun showAlert(title: String, text: String, vibrate: Boolean) {
         val nm = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(MainActivity.ALERT_CHANNEL) == null) {
-            nm.createNotificationChannel(NotificationChannel(
-                MainActivity.ALERT_CHANNEL, getString(R.string.notify_alerts), NotificationManager.IMPORTANCE_DEFAULT))
+        val channel = if (vibrate) ALERT_VIBRATE_CHANNEL else MainActivity.ALERT_CHANNEL
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(channel) == null) {
+            nm.createNotificationChannel(if (vibrate) {
+                NotificationChannel(ALERT_VIBRATE_CHANNEL, getString(R.string.notify_alerts_vibrate), NotificationManager.IMPORTANCE_HIGH).apply {
+                    enableVibration(true)
+                    vibrationPattern = VIBRATE_PATTERN
+                }
+            } else {
+                NotificationChannel(MainActivity.ALERT_CHANNEL, getString(R.string.notify_alerts), NotificationManager.IMPORTANCE_DEFAULT)
+            })
         }
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
         val open = PendingIntent.getActivity(this, 3, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        nm.notify(MainActivity.ALERT_ID, NotificationCompat.Builder(this, MainActivity.ALERT_CHANNEL)
+        val b = NotificationCompat.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("PureConnect")
+            .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setCategory(NotificationCompat.CATEGORY_ERROR)
             .setAutoCancel(true)
             .setContentIntent(open)
-            .build())
+        if (vibrate) b.setVibrate(VIBRATE_PATTERN).setPriority(NotificationCompat.PRIORITY_HIGH) // before Android 8
+        nm.notify(MainActivity.ALERT_ID, b.build())
     }
 
     private fun startForegroundCompat(text: String) {
@@ -562,8 +932,8 @@ class CoreService : VpnService() {
             if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0)
     }
 
-    private fun updateNotification(text: String, title: String = "PureConnect", sub: String? = null) {
-        getSystemService(NotificationManager::class.java).notify(NOTIFY_ID, notification(text, title, sub))
+    private fun updateNotification(text: String, title: String = "PureConnect", sub: String? = null, countdownTo: Long? = null) {
+        getSystemService(NotificationManager::class.java).notify(NOTIFY_ID, notification(text, title, sub, countdownTo))
     }
 
     /** Connected: profile + server as the title, live rates and totals below. */

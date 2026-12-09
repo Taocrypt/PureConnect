@@ -8,4 +8,13 @@
     <string name="notify_kicked">账号已在其他设备登录，本机已被挤下线</string>
     <string name="notify_dropped_bg">VPN 已断开：%1$s</string>
     <string name="notify_updates">更新下载</string>
+    <string name="notify_dropped">VPN 意外断开</string>
+    <string name="notify_kicked_title">已被其他设备挤下线</string>
+    <string name="notify_alerts_vibrate">掉线提醒（震动）</string>
+    <string name="notify_reconnect_title">VPN 已断开，正在自动重连</string>
+    <string name="notify_reconnect_in">%1$d 秒后自动重连 (%2$d/%3$d)</string>
+    <string name="notify_reconnecting_short">%1$d 秒后自动重连</string>
+    <string name="notify_waiting_network">等待网络恢复后重连</string>
+    <string name="notify_reconnect_gave_up">自动重连失败，已停止</string>
+    <string name="notify_revoked_title">VPN 已被其他应用接管</string>
 </resources>

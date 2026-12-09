@@ -19,13 +19,12 @@ import (
 	"time"
 
 	"github.com/mythologyli/zju-connect/client"
-	"github.com/mythologyli/zju-connect/internal/ipresource"
 )
 
 type androidPump struct {
 	tun    io.ReadWriteCloser
 	l3     io.ReadWriteCloser
-	index  *ipresource.Index // nil: no whitelist known, forward everything
+	campus *campusIndex // nil: no whitelist known, forward everything
 	tunMu  sync.Mutex
 	l3Mu   sync.Mutex
 	probe  *probeStack // connectivity tests, nil if unavailable
@@ -34,16 +33,17 @@ type androidPump struct {
 	warned map[string]time.Time
 }
 
-func newAndroidPump(tun, l3 io.ReadWriteCloser, res []client.IPResource, fp *frontProxy) (*androidPump, error) {
+func newAndroidPump(tun, l3 io.ReadWriteCloser, res []client.IPResource, dm *domainMatcher, static []client.IPResource, fp *frontProxy) (*androidPump, error) {
 	p := &androidPump{tun: tun, l3: l3, warned: map[string]time.Time{}}
-	if res != nil {
-		p.index = ipresource.New(res)
+	if res != nil || fp != nil {
+		// Without a whitelist and with a front proxy we still need one
+		// (possibly empty) to tell campus traffic apart.
+		if res == nil {
+			res = []client.IPResource{}
+		}
+		p.campus = newCampusIndex(res, dm, static)
 	}
 	if fp != nil {
-		if p.index == nil {
-			// Without a whitelist we cannot tell campus traffic apart.
-			p.index = ipresource.New([]client.IPResource{})
-		}
 		fb, err := newFallbackStack(fp, tun, &p.tunMu, androidMTU)
 		if err != nil {
 			return nil, err
@@ -125,8 +125,8 @@ func (p *androidPump) run() {
 		dstS := dst.String()
 		conn := proto + ":" + itoa(int64(srcPort)) + ">" + dstS + ":" + itoa(int64(dstPort))
 
-		if p.index != nil {
-			if _, ok := p.index.Match(dst, proto, dstPort); !ok {
+		if p.campus != nil {
+			if !p.campus.match(dst, proto, dstPort) {
 				if p.fb != nil {
 					p.fb.inject(pkt)
 					continue

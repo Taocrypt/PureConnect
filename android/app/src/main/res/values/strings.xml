@@ -8,4 +8,13 @@
     <string name="notify_kicked">This account signed in on another device; this device was signed out</string>
     <string name="notify_dropped_bg">VPN disconnected: %1$s</string>
     <string name="notify_updates">Updates</string>
+    <string name="notify_dropped">VPN disconnected unexpectedly</string>
+    <string name="notify_kicked_title">Signed out by another device</string>
+    <string name="notify_alerts_vibrate">Disconnect alerts (vibrate)</string>
+    <string name="notify_reconnect_title">VPN dropped, reconnecting</string>
+    <string name="notify_reconnect_in">Reconnecting in %1$ds (%2$d/%3$d)</string>
+    <string name="notify_reconnecting_short">Reconnecting in %1$ds</string>
+    <string name="notify_waiting_network">Waiting for the network to reconnect</string>
+    <string name="notify_reconnect_gave_up">Auto reconnect gave up</string>
+    <string name="notify_revoked_title">VPN taken over by another app</string>
 </resources>

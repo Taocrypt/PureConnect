@@ -91,6 +91,11 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "isRunning" -> result.success(CoreService.instance?.isRunning() == true)
+                "setReconnectPolicy" -> {
+                    // Auto reconnect / alerts run in CoreService, also without this UI.
+                    CoreService.setPolicy(this, call.arguments as? String ?: "{}")
+                    result.success(null)
+                }
                 "exitUi" -> {
                     // Lightweight mode: close the UI; the Flutter engine goes
                     // with the activity, CoreService and its notification stay.
@@ -148,6 +153,10 @@ class MainActivity : FlutterActivity() {
                 }
                 "notify" -> result.success(runCatching {
                     showAlert(call.argument<String>("title") ?: "PureConnect", call.argument<String>("body") ?: "")
+                }.isSuccess)
+                "publicLogDir" -> publicLogDir(call.argument<Boolean>("request") == true, result)
+                "scanFile" -> result.success(runCatching {
+                    android.media.MediaScannerConnection.scanFile(this, arrayOf(call.argument<String>("path")), null, null)
                 }.isSuccess)
                 "supportedAbis" -> result.success(Build.SUPPORTED_ABIS.toList())
                 "installApk" -> result.success(installApk(call.argument<String>("path") ?: ""))
@@ -330,6 +339,43 @@ class MainActivity : FlutterActivity() {
         nm.notify(ALERT_ID, n)
     }
 
+    private var pendingLogDir: MethodChannel.Result? = null
+
+    /** Download/PureConnect for logs and debug files, or null when it cannot
+     *  be written. Android 10 uses legacy storage, 11+ may create its own files
+     *  there by path, 9 and older need WRITE_EXTERNAL_STORAGE ([request]). */
+    private fun publicLogDir(request: Boolean, result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT <= 28 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            if (!request) { result.success(null); return }
+            pendingLogDir?.success(null)
+            pendingLogDir = result
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_STORAGE)
+            return
+        }
+        result.success(makeLogDir())
+    }
+
+    private fun makeLogDir(): String? = runCatching {
+        @Suppress("DEPRECATION")
+        val dir = java.io.File(android.os.Environment.getExternalStoragePublicDirectory(
+            android.os.Environment.DIRECTORY_DOWNLOADS), "PureConnect")
+        dir.mkdirs()
+        val probe = java.io.File(dir, ".probe-${System.nanoTime()}")
+        probe.writeText("")
+        probe.delete()
+        dir.absolutePath
+    }.getOrNull()
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_STORAGE) {
+            val ok = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+            pendingLogDir?.success(if (ok) makeLogDir() else null)
+            pendingLogDir = null
+        }
+    }
+
     private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -358,6 +404,7 @@ class MainActivity : FlutterActivity() {
         const val REQ_VPN = 0x5650
         const val REQ_VPN_PROBE = 0x5651
         const val REQ_NOTIFY = 0x4e54
+        const val REQ_STORAGE = 0x5354
         const val ALERT_CHANNEL = "alerts"
         const val ALERT_ID = 0x414c
         const val UPDATE_CHANNEL = "updates"

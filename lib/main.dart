@@ -12,6 +12,7 @@ import 'app.dart';
 import 'core/app_icon.dart';
 import 'core/desktop_window.dart';
 import 'core/lightweight.dart';
+import 'core/log_dir.dart';
 import 'core/system_proxy.dart';
 import 'state/providers.dart';
 
@@ -22,6 +23,8 @@ Future<void> main(List<String> args) async {
   final prefs = await SharedPreferences.getInstance();
   final dataDir = await resolveDataDir();
   _installErrorReporting(dataDir);
+  // Android: logs and debug files live in Download/PureConnect when writable.
+  await resolvePublicLogDir();
   // Lightweight mode: an earlier UI exited and left its core running. Then
   // the system proxy is live and the session gets re-attached, not reset.
   AttachInfo? detached;

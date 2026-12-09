@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zju_connect/core/backend.dart';
+import 'package:zju_connect/core/desktop_shell.dart';
 import 'package:zju_connect/core/lightweight.dart';
 import 'package:zju_connect/core/protocol.dart';
 import 'package:zju_connect/core/system_proxy.dart';
@@ -321,6 +322,32 @@ void main() {
       final backend = DesktopCoreBackend();
       expect(await backend.reattach(AttachInfo(port: port, token: token), timeout: const Duration(seconds: 1)), isFalse);
       expect(await backend.reattach(const AttachInfo(port: 1, token: 'x')), isFalse);
+    });
+  });
+
+  group('tray plan for the detached core', () {
+    test('labels, icon, tooltip parts and session env', () {
+      final plan = DesktopShell.trayPlanFor(
+        s: S('zh'),
+        icon: 'b1',
+        profile: '学校',
+        exe: '/opt/pureconnect/pureconnect',
+        iconFile: '/opt/pureconnect/data/flutter_assets/assets/icon/b1.png',
+        env: const {'DISPLAY': ':0', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/1000/bus', 'LD_PRELOAD': 'x', 'HOME': ''},
+      );
+      expect(plan['show'], '显示主窗口');
+      expect(plan['disconnect'], '断开连接');
+      expect(plan['quit'], '退出');
+      expect(plan['title'], 'PureConnect');
+      expect(plan['profile'], '学校');
+      expect((plan['status'] as Map)['connected'], '已连接');
+      expect(plan['icon'], endsWith('b1.png'));
+      if (!Platform.isWindows) {
+        // Only the session variables the core accepts, never empty ones.
+        expect(plan['env'], {'DISPLAY': ':0', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/1000/bus'});
+      }
+      // Encodes into the detach command as is.
+      expect(() => jsonEncode({'tray': plan}), returnsNormally);
     });
   });
 

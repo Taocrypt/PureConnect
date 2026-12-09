@@ -79,6 +79,8 @@ func parseDNSAnswers(b []byte) {
 	if err := parser.SkipAllQuestions(); err != nil {
 		return
 	}
+	var ips []net.IP
+	defer func() { notifyDNSAnswer(q.Name.String(), ips) }()
 	for {
 		h, err := parser.AnswerHeader()
 		if err != nil {
@@ -89,7 +91,9 @@ func parseDNSAnswers(b []byte) {
 			if err != nil {
 				return
 			}
-			flows.learnName(net.IP(a.A[:]).String(), q.Name.String())
+			ip := net.IP(append([]byte(nil), a.A[:]...))
+			ips = append(ips, ip)
+			flows.learnName(ip.String(), q.Name.String())
 			continue
 		}
 		if err := parser.SkipAnswer(); err != nil {

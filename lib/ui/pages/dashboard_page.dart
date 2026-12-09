@@ -107,13 +107,13 @@ class _StatusCard extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final st = ref.watch(coreProvider);
-    if (st.isConnected) ref.watch(_clockProvider);
+    if (st.isConnected || st.reconnectAt != null) ref.watch(_clockProvider);
     final profile = ref.watch(selectedProfileProvider);
     final mobile = isMobileLayout(context);
     final colorScheme = context.colorScheme;
     final colors = DashboardColors.of(context);
     final running = st.isConnected;
-    final (chip, tone) = switch (st.state) {
+    final (chip, tone) = st.isReconnecting ? (context.tr('reconnecting'), DashboardChipTone.warn) : switch (st.state) {
       CoreState.connected => (context.tr('running'), DashboardChipTone.ok),
       CoreState.starting || CoreState.connecting => (context.tr('connecting'), DashboardChipTone.warn),
       CoreState.stopping => (context.tr('stopping'), DashboardChipTone.warn),
@@ -198,6 +198,20 @@ class _StatusCard extends ConsumerWidget {
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: DashboardText.label(context).copyWith(color: colorScheme.error)),
+                      ],
+                      if (st.isReconnecting) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                            st.reconnectAt == null
+                                ? context.tr('reconnect_waiting_network')
+                                : context.tr('reconnect_countdown', {
+                                    's': '${st.reconnectAt!.difference(DateTime.now()).inSeconds.clamp(0, 3600)}',
+                                    'n': '${st.reconnectAttempt}',
+                                    'max': '${st.reconnectMax}',
+                                  }),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: DashboardText.label(context)),
                       ],
                     ]),
                   ),

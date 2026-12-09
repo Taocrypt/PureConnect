@@ -5,7 +5,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net"
+	"strings"
 	"os"
 	"syscall"
 	"time"
@@ -25,7 +27,17 @@ func runAndroidTun(em *emitter, conf configs.Config, opts startOptions, vpnClien
 		return errors.New("tun_fd_socket is required for android_fd mode")
 	}
 	_, dns, secondary := remoteDNS(conf, vpnClient)
+	// Domain resources (sites listed by name only) are routed by address:
+	// the rclist DNS table gives their addresses up front, DNS answers seen
+	// later add the rest (domain_routes.go).
+	dm := newDomainMatcher(r.domainResources)
+	static := staticDomainIPResources(dm, r.dnsResource)
+	hosts := newHostsTable(r.dnsResource)
+	activeHosts.Store(&hosts)
 	info := sessionInfo(conf, vpnClient, r, "android_tun")
+	if conf.DialDirectProxy == "" {
+		info.Routes = mergeRoutes(info.Routes, static)
+	}
 	info.DNSServer = dns
 	info.SecondaryDNS = secondary
 	if conf.DialDirectProxy != "" {
@@ -66,13 +78,21 @@ func runAndroidTun(em *emitter, conf configs.Config, opts startOptions, vpnClien
 			fp.failed("probe", err)
 		}
 	}
-	p, err := newAndroidPump(os.NewFile(uintptr(fd), "tun"), l3, r.ipResources, fp)
+	p, err := newAndroidPump(os.NewFile(uintptr(fd), "tun"), l3, r.ipResources, dm, static, fp)
 	if err != nil {
 		l3.Close()
 		return fmt.Errorf("front proxy stack: %w", err)
 	}
+	if p.campus != nil {
+		learn := func(host string, ips []net.IP) {
+			if p.campus.learn(host, ips) {
+				log.Printf("%s -> %v (domain resource, via VPN)", strings.TrimSuffix(host, "."), ips)
+			}
+		}
+		dnsLearnHook.Store(&learn)
+	}
 	if vip, err := vpnClient.IP(); err == nil {
-		ps, err := newProbeStack(vip, net.ParseIP(info.DNSServer), p.index, p.l3, &p.l3Mu)
+		ps, err := newProbeStack(vip, net.ParseIP(info.DNSServer), p.campus.index, p.l3, &p.l3Mu)
 		if err != nil {
 			em.log("warning", "connectivity test unavailable: "+err.Error())
 		} else {
@@ -82,6 +102,10 @@ func runAndroidTun(em *emitter, conf configs.Config, opts startOptions, vpnClien
 		}
 	}
 	go func() {
+		defer func() {
+			dnsLearnHook.Store(nil)
+			activeHosts.Store(nil)
+		}()
 		p.run()
 		em.log("info", "TUN stack stopped")
 		em.state("error", errors.New("tunnel closed"))

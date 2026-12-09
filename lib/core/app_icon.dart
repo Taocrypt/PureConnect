@@ -85,6 +85,15 @@ Future<String?> currentLauncherIcon() async {
   }
 }
 
+/// The icon file a detached core's tray shows for [id]: the bundled .ico
+/// on Windows, the .png elsewhere (absolute paths inside the app bundle).
+String trayIconFile(String id) {
+  if (!appIcons.contains(id)) id = defaultAppIcon;
+  if (Platform.isMacOS) return p.join(_macAssets(), '$id.png');
+  final assets = p.join(File(Platform.resolvedExecutable).parent.path, 'data', 'flutter_assets', 'assets', 'icon');
+  return p.join(assets, Platform.isWindows ? '$id.ico' : '$id.png');
+}
+
 String _macAssets() => p.join(File(Platform.resolvedExecutable).parent.parent.path,
     'Frameworks', 'App.framework', 'Resources', 'flutter_assets', 'assets', 'icon');
 

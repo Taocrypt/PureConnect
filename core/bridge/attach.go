@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -52,6 +53,8 @@ type RestorePlan struct {
 	// Written with the error when the core ends with one while no UI is
 	// attached, so the next launch can say what happened.
 	ExitNote string `json:"exit_note,omitempty"`
+	// The tray shown while no UI is around (see tray.go).
+	Tray *TrayPlan `json:"tray,omitempty"`
 }
 
 type WinProxy struct {
@@ -94,6 +97,11 @@ func (p *RestorePlan) validate() error {
 	}
 	if err := check("attach_file", p.AttachFile); err != nil {
 		return err
+	}
+	if p.Tray != nil {
+		if err := p.Tray.validate(); err != nil {
+			return err
+		}
 	}
 	return check("exit_note", p.ExitNote)
 }
@@ -142,6 +150,14 @@ type attachHub struct {
 	backlog  [][]byte
 	plan     *RestorePlan
 	onClient func(c net.Conn) // reads the client's commands
+
+	// Tray while no UI is around (tray.go).
+	primaryGone bool   // the UI that started the core exited
+	closing     bool   // the core is ending: no new tray
+	state       string // last core state, for the tooltip
+	trayMu      sync.Mutex
+	tray        atomic.Pointer[trayProc]
+	onTrayExit  func() // the tray's 断开连接 / 退出
 }
 
 func newAttachHub(em *emitter) *attachHub {
@@ -161,6 +177,15 @@ func (h *attachHub) publish(typ string, line []byte, delivered bool) {
 	defer h.mu.Unlock()
 	if stickyTypes[typ] {
 		h.sticky[typ] = line
+	}
+	if typ == "state" {
+		var ev Event
+		if json.Unmarshal(line, &ev) == nil && ev.State != "" {
+			h.state = ev.State
+			if t := h.tray.Load(); t != nil && h.plan != nil && h.plan.Tray != nil {
+				t.send(trayMessage{Tooltip: h.plan.Tray.tooltip(ev.State)})
+			}
+		}
 	}
 	for c := range h.clients {
 		_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
@@ -219,6 +244,13 @@ func (h *attachHub) detach(token string, plan *RestorePlan, primary bool) (int, 
 		if plan != nil {
 			h.plan = plan
 		}
+	} else if plan != nil && plan.Tray != nil && h.plan != nil {
+		// A re-attached UI going lightweight again: its tray labels and icon
+		// (the user may have changed them) replace the old ones.
+		if err := plan.Tray.validate(); err != nil {
+			return 0, err
+		}
+		h.plan.Tray = plan.Tray
 	}
 	if !h.detached {
 		h.detached = true
@@ -304,6 +336,8 @@ func (h *attachHub) handshake(c net.Conn) {
 		_ = c.Close()
 		return
 	}
+	// A UI is back: it has its own tray.
+	h.refreshTray()
 	if onClient != nil {
 		onClient(&bufferedConn{Conn: c, r: r})
 	}
@@ -311,6 +345,85 @@ func (h *attachHub) handshake(c net.Conn) {
 	delete(h.clients, client)
 	h.mu.Unlock()
 	_ = c.Close()
+	// That UI went away again (lightweight once more, or it died) while the
+	// core keeps running: the tray comes back.
+	h.refreshTray()
+}
+
+// primaryLeft records that the UI which started the core exited (it
+// detached first), and shows the tray.
+func (h *attachHub) primaryLeft() {
+	h.mu.Lock()
+	h.primaryGone = true
+	h.mu.Unlock()
+	h.refreshTray()
+}
+
+// refreshTray shows the tray helper while the core is detached with no UI
+// at all, and removes it otherwise.
+func (h *attachHub) refreshTray() {
+	h.trayMu.Lock()
+	defer h.trayMu.Unlock()
+	h.mu.Lock()
+	var plan *TrayPlan
+	if h.plan != nil {
+		plan = h.plan.Tray
+	}
+	want := plan != nil && h.detached && h.primaryGone && len(h.clients) == 0 && !h.closing
+	tooltip, owner := "", ""
+	if plan != nil {
+		tooltip = plan.tooltip(h.state)
+		owner = h.plan.AttachFile
+	}
+	h.mu.Unlock()
+	cur := h.tray.Load()
+	if !want {
+		if cur != nil {
+			h.tray.Store(nil)
+			cur.stop()
+		}
+		return
+	}
+	if cur != nil {
+		return
+	}
+	p, err := startTrayHelper(plan, tooltip, owner, h.trayCommand)
+	if err != nil {
+		h.em.log("warning", "lightweight mode: no tray icon: "+err.Error())
+		return
+	}
+	h.tray.Store(p)
+	go func() {
+		<-p.done
+		// Ended on its own (no tray support, no tray host, crashed): don't
+		// retry, the core keeps running without it.
+		if h.tray.CompareAndSwap(p, nil) {
+			h.em.log("warning", "lightweight mode: the tray icon ended")
+		}
+	}()
+}
+
+func (h *attachHub) trayCommand(cmd string) {
+	switch cmd {
+	case "show":
+		h.em.log("info", "lightweight mode: tray: opening the app")
+	case "disconnect", "quit":
+		h.em.log("info", "lightweight mode: tray: "+cmd)
+		h.mu.Lock()
+		f := h.onTrayExit
+		h.mu.Unlock()
+		if f != nil {
+			f()
+		}
+	}
+}
+
+// stopTray removes the tray for good (the core is ending).
+func (h *attachHub) stopTray() {
+	h.mu.Lock()
+	h.closing = true
+	h.mu.Unlock()
+	h.refreshTray()
 }
 
 // bufferedConn reads through the handshake's reader (it may hold the
@@ -325,6 +438,7 @@ func (b *bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
 // finish runs on core exit: restores the proxy, notes an error nobody saw,
 // removes the attach file and drops the re-attached UIs.
 func (h *attachHub) finish(code int, lastErr string, uiPresent bool) {
+	h.stopTray()
 	h.mu.Lock()
 	plan := h.plan
 	detached := h.detached

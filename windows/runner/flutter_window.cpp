@@ -408,6 +408,31 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+// The system accent colour as 0xFFRRGGBB: the DWM colorization colour, or
+// HKCU\Software\Microsoft\Windows\DWM\AccentColor (stored as 0xAABBGGRR)
+// when DWM can't say (some Windows 10 setups, a session without
+// composition, a failing call).
+static std::optional<uint32_t> SystemAccentColor() {
+  DWORD color = 0;
+  BOOL opaque = FALSE;
+  if (SUCCEEDED(DwmGetColorizationColor(&color, &opaque)) &&
+      (color & 0x00FFFFFFu) != 0) {
+    return color | 0xFF000000u;
+  }
+  DWORD abgr = 0;
+  DWORD size = sizeof(abgr);
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM",
+                   L"AccentColor", RRF_RT_REG_DWORD, nullptr, &abgr,
+                   &size) == ERROR_SUCCESS) {
+    const uint32_t r = abgr & 0xFFu;
+    const uint32_t g = (abgr >> 8) & 0xFFu;
+    const uint32_t b = (abgr >> 16) & 0xFFu;
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+  }
+  if (color != 0) return color | 0xFF000000u;
+  return std::nullopt;
+}
+
 void FlutterWindow::HandleWindowCall(
     const flutter::MethodCall<EncodableValue>& call,
     std::unique_ptr<flutter::MethodResult<EncodableValue>> result) {
@@ -488,11 +513,10 @@ void FlutterWindow::HandleWindowCall(
     }
     result->Success(EncodableValue(ok));
   } else if (method == "systemAccent") {
-    // The accent colour (DWM colorization), 0xAARRGGBB.
-    DWORD color = 0;
-    BOOL opaque = FALSE;
-    if (SUCCEEDED(DwmGetColorizationColor(&color, &opaque))) {
-      result->Success(EncodableValue(static_cast<int64_t>(color | 0xFF000000u)));
+    // The accent colour, 0xAARRGGBB (null when Windows has none).
+    std::optional<uint32_t> color = SystemAccentColor();
+    if (color) {
+      result->Success(EncodableValue(static_cast<int64_t>(*color)));
     } else {
       result->Success(EncodableValue());
     }
@@ -694,6 +718,12 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     // Logoff/shutdown: Dart won't get to run, put the old proxy back now.
     WriteProxy(*proxy_guard_);
     proxy_guard_.reset();
+  }
+  if (message == WM_DWMCOLORIZATIONCOLORCHANGED ||
+      (message == WM_SETTINGCHANGE && lparam != 0 &&
+       wcscmp(reinterpret_cast<const wchar_t*>(lparam), L"ImmersiveColorSet") == 0)) {
+    // Another accent colour was picked: Dart reads it again.
+    Notify("accentChanged");
   }
   if (message == WM_SIZE && wparam == SIZE_MINIMIZED) {
     // Dart hides the window to the tray when "minimise to tray" is on.

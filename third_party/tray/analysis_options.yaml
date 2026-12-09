@@ -7,4 +7,3 @@ analyzer:
     - windows/**
     - macos/**
     - linux/**
-include: ../../lint_options.yaml

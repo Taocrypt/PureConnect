@@ -401,6 +401,11 @@ func (f *fallbackStack) handleUDP(r *udp.ForwarderRequest) bool {
 				return
 			}
 			q := append([]byte(nil), buf[:n]...)
+			if resp, ok := hostsAnswer(q); ok {
+				parseDNSAnswers(resp)
+				_, _ = local.Write(resp)
+				continue
+			}
 			go func() {
 				c, err := net.DialTimeout("udp", server, 5*time.Second)
 				if err != nil {

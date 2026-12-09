@@ -144,6 +144,7 @@ class AppSettings {
     this.autoReconnect = false,
     this.reconnectDelay = 5,
     this.notifications = true,
+    this.vibrateOnDrop = true,
     this.minimizeToTray = false,
     this.lightweightMode = false,
     this.lightweightMinutes = 3,
@@ -274,6 +275,9 @@ class AppSettings {
   int reconnectDelay;
   /// System notifications: unexpected disconnect, reconnecting, hidden to tray.
   bool notifications;
+  /// Android: vibrate once when the VPN drops unexpectedly or is kicked
+  /// offline (not on a disconnect the user asked for, not per retry).
+  bool vibrateOnDrop;
   /// Desktop: minimising the window hides it to the tray.
   bool minimizeToTray;
   /// Lightweight mode (轻量模式): after the window has been hidden in the
@@ -366,6 +370,7 @@ class AppSettings {
         'autoReconnect': autoReconnect,
         'reconnectDelay': reconnectDelay,
         'notifications': notifications,
+        'vibrateOnDrop': vibrateOnDrop,
         'minimizeToTray': minimizeToTray,
         'lightweightMode': lightweightMode,
         'lightweightMinutes': lightweightMinutes,
@@ -450,6 +455,7 @@ class AppSettings {
       autoReconnect: v('autoReconnect', false),
       reconnectDelay: v('reconnectDelay', 5),
       notifications: v('notifications', true),
+      vibrateOnDrop: v('vibrateOnDrop', true),
       minimizeToTray: v('minimizeToTray', false),
       lightweightMode: v('lightweightMode', false),
       lightweightMinutes: v('lightweightMinutes', 3).clamp(1, 1440).toInt(),

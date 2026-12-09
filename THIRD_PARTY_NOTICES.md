@@ -29,6 +29,15 @@ licences shows the licence of every Flutter / Dart package as well.
 - 来源：FlClash（<https://github.com/chen08209/FlClash>）的 `plugins/tray`
 - 许可：MIT，原许可文件保留在 [`third_party/tray/LICENSE`](third_party/tray/LICENSE)
 
+### Go 依赖 / Go modules
+
+内核构建时在上游 zju-connect 的依赖之外额外引入（见 `core/build.sh`）：
+
+- fyne.io/systray — <https://github.com/fyne-io/systray> — Apache-2.0（轻量模式下内核自带的托盘图标）
+- github.com/godbus/dbus/v5 — <https://github.com/godbus/dbus> — BSD-2-Clause（systray 在 Linux 上的依赖）
+
+上游 zju-connect 自身的 Go 依赖各自以其许可发布。
+
 ## 派生的代码 / Derived code
 
 ### FlClash
